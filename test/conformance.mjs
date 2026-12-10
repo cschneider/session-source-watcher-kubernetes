@@ -1,0 +1,37 @@
+// SPDX-License-Identifier: Apache-2.0
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { idFromUrl } from "../lib/targets.mjs";
+import { fakeApi } from "./fake-api.mjs";
+
+const root = process.env.SSW_PLUGIN_DIR ? resolve(process.env.SSW_PLUGIN_DIR) : dirname(dirname(fileURLToPath(import.meta.url)));
+const fixture = await fakeApi();
+try {
+  const env = { ...process.env, SSW_STATE_DIR: join(fixture.dir, "watcher") };
+  const cli = process.env.SSW_CLI;
+  async function ssw(...args) {
+    const options = { env, stdio: ["ignore", "pipe", "inherit"] };
+    const child = cli ? spawn(process.execPath, [resolve(cli), ...args], options) : spawn("ssw", args, options);
+    let output = "";
+    child.stdout.on("data", (chunk) => { output += chunk; });
+    const [code] = await once(child, "close");
+    if (code !== 0) process.stdout.write(output);
+    assert.equal(code, 0, `ssw ${args.slice(0, 2).join(" ")} must pass`);
+    return output;
+  }
+  await ssw("plugin", "install", root);
+  const { kubeconfig, context, namespace, deployment, container, image } = fixture.target;
+  const registration = await ssw("plugin", "run", "kubernetes", "register", "--kubeconfig", kubeconfig,
+    "--context", context, "--namespace", namespace, "--deployment", deployment, "--container", container, "--image", image);
+  const url = registration.trim().split("\n")[0];
+  assert.ok(idFromUrl(url), "registration returns an opaque locator");
+  const output = await ssw("plugin", "check", root, "--url", url, "--state-dir", join(env.SSW_STATE_DIR, "plugin-state", "kubernetes"));
+  process.stdout.write(output);
+  assert.doesNotMatch(output, /\bSKIP\b/i, "fixture conformance must exercise reads, not skip them");
+  assert.ok(fixture.calls.length >= 5, "conformance exercised the fake API, not only protocol schemas");
+} finally {
+  await fixture.close();
+}
