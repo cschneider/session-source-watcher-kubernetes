@@ -99,6 +99,7 @@ async function read(params, signal) {
   }
 }
 
+let richStatus = false;
 const handlers = new Map(Object.entries({
   initialize({ daemonVersion }) {
     // The watcher builds directly from source as "dev". Use only a dev build containing its final-sweep contract.
@@ -107,6 +108,8 @@ const handlers = new Map(Object.entries({
     if (daemonVersion !== "dev" && !(major > 0 || (major === 0 && (minor > 6 || (minor === 6 && patch >= 15))))) {
       throw new RpcError(-32000, "Kubernetes rollout verification requires Session Source Watcher 0.6.15 or later.");
     }
+    // Status title, detail and progress need a watcher whose schema accepts them (0.6.18 or later); "dev" builds may predate them.
+    richStatus = daemonVersion !== "dev" && (major > 0 || minor > 6 || (minor === 6 && patch >= 18));
     return { name: manifest.name, version: manifest.version, sources: manifest.sources.map(({ type }) => type) };
   },
   async canonicalize({ type, url }) {
@@ -160,6 +163,10 @@ function daemon() {
       if (pending.size >= manifest.concurrency) throw new RpcError(-32000, "Plugin concurrency limit reached.");
       pending.set(id, controller);
       const result = await handler(params, controller.signal);
+      if (!richStatus && result?.status) {
+        const { title, detail, progress, ...status } = result.status;
+        result.status = status;
+      }
       if (controller.signal.aborted) throw new RpcError(-32800, "Request cancelled.");
       send({ id, result });
     } catch (error) {
