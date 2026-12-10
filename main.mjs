@@ -108,8 +108,8 @@ const handlers = new Map(Object.entries({
     if (daemonVersion !== "dev" && !(major > 0 || (major === 0 && (minor > 6 || (minor === 6 && patch >= 15))))) {
       throw new RpcError(-32000, "Kubernetes rollout verification requires Session Source Watcher 0.6.15 or later.");
     }
-    // Status title, detail and progress need a watcher whose schema accepts them (0.6.18 or later).
-    richStatus = daemonVersion === "dev" || major > 0 || minor > 6 || (minor === 6 && patch >= 18);
+    // Status title, detail and progress need a watcher whose schema accepts them (0.6.18 or later); "dev" builds may predate them.
+    richStatus = daemonVersion !== "dev" && (major > 0 || minor > 6 || (minor === 6 && patch >= 18));
     return { name: manifest.name, version: manifest.version, sources: manifest.sources.map(({ type }) => type) };
   },
   async canonicalize({ type, url }) {
