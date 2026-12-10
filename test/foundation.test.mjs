@@ -209,8 +209,7 @@ test("template watches separate same-image intent from ready Pods and report a p
 
   observed = { ...intended, sets: wrong.sets, pods: wrong.pods };
   result = await sample(result.cache);
-  assert.equal(result.status.label, "Template applied");
-  assert.match(result.status.summary, /controller-owned ReplicaSet/);
+  assert.equal(result.status.label, "Starting pods");
   assert.equal(result.terminal, undefined);
   observed = { ...intended, pods: [intended.pods[0], wrong.pods[1]] };
   result = await sample(result.cache);
@@ -232,13 +231,13 @@ test("template watches separate same-image intent from ready Pods and report a p
   };
   const nominated = await nominate(result.cache);
   const verified = await sample(nominated.cache, true);
-  assert.equal(verified.status.label, "Rollout verified");
+  assert.equal(verified.status.label, "Verified");
   assert.match(verified.terminalEvent.summary.detail, /Ready Pods from the matching template/);
   assert.ok([wrong, intended].every(({ current }) => current.spec.template.spec.containers.find(({ name }) => name === "web").image === image));
 
   const already = await nominate({});
-  assert.equal(already.status.label, "Template already matching");
-  assert.equal((await sample(already.cache, true)).status.label, "Rollout verified (already matching)");
+  assert.equal(already.status.label, "Verifying (already matching)");
+  assert.equal((await sample(already.cache, true)).status.label, "Verified (already matching)");
   observed = structuredClone(wrong);
   observed.current.metadata.generation = 5;
   const reverted = await sample(already.cache, true);
@@ -284,7 +283,7 @@ test("exact image evidence is consecutive, sweep-fenced and independent of the p
   api = rpc(t, fixture);
   const confirmed = await sample({ cache: second.cache, final: true });
   assert.equal(confirmed.terminal, "verified");
-  assert.equal(confirmed.status.label, "Rollout verified (already matching)");
+  assert.equal(confirmed.status.label, "Verified (already matching)");
   assert.equal(confirmed.terminalEvent.category, "state");
   assert.match(confirmed.terminalEvent.summary.detail, /example\/web.*example\.invalid\/web:v2/);
   assert.equal((await sample({ cache: confirmed.cache })).terminal, undefined, "a rerun needs fresh samples even with a shared cache");
@@ -385,7 +384,7 @@ test("exact image evidence is consecutive, sweep-fenced and independent of the p
   assert.equal(newSample.terminal, undefined);
   const nominated = await sample({ cache: newSample.cache });
   assert.equal(nominated.terminal, "verified");
-  assert.equal((await sample({ cache: nominated.cache, final: true })).status.label, "Rollout verified");
+  assert.equal((await sample({ cache: nominated.cache, final: true })).status.label, "Verified");
 });
 
 test("kubectl receives only scoped GETs, bounds output and maps errors without exposing stderr", { timeout: 15_000 }, async () => {

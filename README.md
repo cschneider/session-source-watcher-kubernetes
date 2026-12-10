@@ -19,7 +19,7 @@ Omit `--min-generation` if there is no minimum. Use an explicit tag or digest; a
 
 ### Register and watch a fleet
 
-Save an owner-only JSON file (mode `0600`) with an explicit target list. Each member needs the exact context, namespace, Deployment and regular container, with an optional absolute `kubeconfig` path. Contexts may refer to different API origins. Supply one exact image for the fleet:
+Save an owner-only JSON file (mode `0600`) with an explicit target list. Each member needs the exact context, namespace, Deployment and regular container, with an optional absolute `kubeconfig` path and an optional `minGeneration`. Use `minGeneration` to follow a rollout that keeps the same image, such as a configuration or annotation change: a target counts as applied only from that Deployment generation. Contexts may refer to different API origins. Supply one exact image for the fleet:
 
 ```json
 [
@@ -30,12 +30,14 @@ Save an owner-only JSON file (mode `0600`) with an explicit target list. Each me
 
 ```sh
 ssw plugin run kubernetes register-fleet --targets /absolute/path/to/fleet.json \
-  --image registry.example.invalid/web:v2
+  --image registry.example.invalid/web:v2 [--name "Prod"]
 ```
+
+`--name` (up to 60 characters) titles the watch, for example `frontend :v2 · Prod`; without it the title counts the targets.
 
 Register at most 100 distinct targets. Repeat entries for the same context, API origin, namespace, Deployment and container collapse into one; conflicting kubeconfig selections for a duplicate are rejected. Registration pins every target with one Deployment GET each, in series. If any target cannot be pinned, registration fails without publishing a fleet URL. Identical selections, pins, image and timeout give the same URL regardless of list order. The plugin never reads Git, discovers extra targets, or changes the registered list.
 
-Enroll the returned `k8s-fleet://fleet/<id>` URL with `watch_add`. This creates **one** watch. The panel reports, for example, `10/79 verified · 4 rolling out · 65 waiting · 0 blocked/stale`. Counts always sum to the fixed list size. Progress is quiet in chat; new blockers and targets stalled for 20 minutes are reported through the `state` category. Evidence age is tracked per target; observations older than 30 minutes no longer count as verified. An unreadable target stays in the denominator.
+Enroll the returned `k8s-fleet://fleet/<id>` URL with `watch_add`. This creates **one** watch. The panel shows a bar and counts, for example `10/79 verified · 4 updating · 64 not applied yet · 1 stuck`, which always sum to the fixed list size. Its second line names up to five targets that need attention (stuck, unreachable or without progress for 20 minutes) with the reason, such as a pod in CrashLoopBackOff, and the time in that state; otherwise it shows the elapsed time and, once three targets are verified, an estimate of the time left. Progress is quiet in chat; new blockers and targets stalled for 20 minutes are reported through the `state` category. Evidence age is tracked per target; observations older than 30 minutes no longer count as verified. An unreadable target stays in the denominator.
 
 The fleet uses the same verification predicate as a single Deployment. Once every target has a recent candidate, the plugin rechecks the entire fleet in bounded batches, oldest evidence first. A failed, contradictory or stale observation prevents completion. The final watcher read refreshes the oldest confirmation again and reports success only if every target passed the fleet sweep and its confirmation is still within **30 minutes**. This verifies a window of observations across the fleet; Kubernetes does not provide an atomic snapshot across clusters.
 
@@ -64,9 +66,20 @@ ssw plugin run kubernetes register-fleet --targets /absolute/path/to/fleet.json 
   --template-conditions /absolute/path/to/conditions.json
 ```
 
-Omit `--image` and `--container` for template watches. Omit `container` from every fleet entry; the same conditions apply to each explicitly listed Deployment. Identical conditions reuse the same opaque URL regardless of clause order. `--min-generation` remains available for single targets.
+Omit `--image` and `--container` for template watches. Omit `container` from every fleet entry; the same conditions apply to each explicitly listed Deployment. Identical conditions reuse the same opaque URL regardless of clause order. `--min-generation` (single targets) and `minGeneration` (fleet entries) work with templates too.
 
-The single watch reports **Template applied** when the Deployment meets the conditions and verifies separately that enough ready Pods come from the matching ReplicaSet. Fleet counts distinguish waiting targets from those rolling out and those verified. A template that already matched on the first observation still needs ready Pods and a final sweep. Completion reports whether the template was already matching (the count for fleets); matching state does not identify which change produced it.
+The watch verifies separately that enough ready Pods come from the matching ReplicaSet once the Deployment meets the conditions. A template that already matched on the first observation still needs ready Pods and a final sweep. Completion reports whether the template was already matching (the count for fleets); matching state does not identify which change produced it.
+
+## What the watch shows
+
+A single watch is titled `<deployment> @ <context>`, with `<namespace> · <container> :<tag> · generation ≥N` below it. Its status names the stage and how long it has been in it:
+
+- **Not applied yet**: the Deployment does not have the requested image, template or generation, for example `Generation 26 deployed; waiting for 27 · 12 min`.
+- **Updating pods** / **Starting pods**: the controller is replacing Pods, with counts such as `2/3 new pods ready`.
+- **Verifying** and **Verified**: all new Pods are ready; verification confirms it on a second sample and a final sweep.
+- **Stuck**, **Paused**, **Superseded** or **Unreachable**: the reason, such as `1 pod CrashLoopBackOff, 5 restarts` or a progress deadline.
+
+While Pods are being replaced, the plugin reads them to name the most common problem: CrashLoopBackOff, image pull errors, container configuration errors, or Pending Pods that cannot be scheduled. Watchers older than 0.6.18 show no titles or bars; the status then starts with `<namespace>/<deployment>`.
 
 ## Verification and delivery
 
