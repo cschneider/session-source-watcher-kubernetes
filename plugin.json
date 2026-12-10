@@ -1,7 +1,7 @@
 {
   "protocol": 1,
   "name": "kubernetes",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "command": ["node", "main.mjs"],
   "concurrency": 2,
   "budget": { "callsPerHour": 600, "callsPerRead": 12 },
@@ -11,12 +11,12 @@
       "hosts": ["k8s-rollout://target"],
       "urlPatterns": ["^k8s-rollout://target/[0-9a-f]{64}$"],
       "units": [{ "name": "deployment", "category": "fields", "model": "snapshot" }],
-      "categories": ["fields"],
-      "defaults": { "cadenceS": 300, "minCadenceS": 30, "until": [] },
+      "categories": ["fields", "state"],
+      "defaults": { "cadenceS": 300, "minCadenceS": 30, "until": ["verified"] },
       "readDeadlineS": 20,
       "activePolling": true,
-      "projectionVersion": 1,
-      "urgency": { "fields": "passive" }
+      "projectionVersion": 2,
+      "urgency": { "fields": "passive", "state": "immediate" }
     }
   ]
 }

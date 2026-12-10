@@ -3,6 +3,7 @@ import { parseArgs } from "node:util";
 import { createInterface } from "node:readline";
 import { createClient } from "./lib/client.mjs";
 import { KubernetesError } from "./lib/profile.mjs";
+import { interruptedSample, observeRollout, rolloutStatus } from "./lib/rollout.mjs";
 import { idFromUrl, keyFor, loadTarget, pinnedProfile, register, TYPE, urlFor } from "./lib/targets.mjs";
 import manifest from "./plugin.json" with { type: "json" };
 
@@ -27,33 +28,35 @@ async function targetFor(type, id) {
 }
 
 async function read(params, signal) {
-  const { type, locator, key, dueUnits, account, deadline, callAllowance } = params;
+  const { type, locator, key, dueUnits, account, deadline, callAllowance, cache = {}, final = false } = params;
   const target = await targetFor(type, locator?.id);
   if (key !== keyFor(locator.id) || !Array.isArray(dueUnits) || dueUnits.some((unit) => unit !== "deployment") ||
       !Number.isSafeInteger(deadline) || (callAllowance !== undefined && (!Number.isSafeInteger(callAllowance) || callAllowance < 0))) {
     throw new RpcError(-32602, "Invalid Kubernetes read parameters.");
   }
   if (!dueUnits.length) return { units: {}, cache: {}, calls: 0 };
-  if (callAllowance === 0) return { units: { deployment: { outcome: "partial", items: [] } }, cache: {}, calls: 0 };
   let client;
   try {
     if (account !== target.account) throw new KubernetesError("auth", "Read account does not match the Kubernetes target.");
     const profile = await pinnedProfile(target);
+    if (callAllowance === 0) return {
+      units: { deployment: { outcome: "partial", items: [] } }, cache: interruptedSample(cache), calls: 0,
+    };
     client = createClient(profile, target.namespace, { deadline, signal, allowance: callAllowance });
-    const deployment = await client.getDeployment(target.deployment);
-    if (deployment.metadata.uid !== target.uid) {
-      throw new KubernetesError("not-found", "The Deployment was replaced; register the replacement explicitly.");
-    }
+    const result = await observeRollout(client, target, cache, final);
+    const status = rolloutStatus(target, result.state, result.detail, result.alreadyMatching);
     return {
-      units: { deployment: { outcome: "full", items: [{
-        key: "deployment",
-        category: "fields",
-        projection: { generation: deployment.metadata.generation },
-        summary: { what: "Deployment generation", detail: String(deployment.metadata.generation) },
-      }] } },
-      cache: {},
+      units: { deployment: { outcome: result.outcome, items: [] } },
+      cache: result.cache,
       calls: client.calls,
-      status: { state: "observing", label: "Deployment observed", turn: "none", tone: "active", icon: [] },
+      status,
+      ...(result.state === "verifying" ? { nextDueS: { deployment: 30 } } : {}),
+      ...(result.terminal ? { terminal: result.terminal } : {}),
+      ...(result.state === "verified" ? { terminalEvent: { category: "state", summary: {
+        what: status.label,
+        detail: `${target.namespace}/${target.deployment} · ${target.container}: ${target.image}`,
+        url: urlFor(locator.id),
+      } } } : {}),
     };
   } catch (error) {
     if (signal.aborted) throw new RpcError(-32800, "Request cancelled.");
@@ -61,14 +64,22 @@ async function read(params, signal) {
     return {
       units: { deployment: { outcome: "failed", error: error.message } },
       error: { kind: error.kind, message: error.message, ...(error.retryAfterS && { retryAfterS: error.retryAfterS }) },
-      cache: {},
+      cache: interruptedSample(cache),
       calls: client?.calls ?? 0,
     };
   }
 }
 
 const handlers = new Map(Object.entries({
-  initialize: () => ({ name: manifest.name, version: manifest.version, sources: [TYPE] }),
+  initialize({ daemonVersion }) {
+    // The watcher builds directly from source as "dev". Use only a dev build containing its final-sweep contract.
+    const version = /^(\d+)\.(\d+)\.(\d+)$/.exec(daemonVersion);
+    const [, major, minor, patch] = version?.map(Number) ?? [];
+    if (daemonVersion !== "dev" && !(major > 0 || (major === 0 && (minor > 6 || (minor === 6 && patch >= 15))))) {
+      throw new RpcError(-32000, "Kubernetes rollout verification requires Session Source Watcher 0.6.15 or later.");
+    }
+    return { name: manifest.name, version: manifest.version, sources: [TYPE] };
+  },
   async canonicalize({ type, url }) {
     const id = idFromUrl(url);
     await targetFor(type, id);

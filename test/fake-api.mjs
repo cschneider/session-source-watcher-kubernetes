@@ -16,6 +16,31 @@ export const deployment = {
   spec: { selector: { matchLabels: { app: "web" } }, template: { spec: { containers: [{ name: "web", image: "example.invalid/web:v1" }] } } },
 };
 
+export function converged(fixture) {
+  const current = structuredClone(deployment);
+  current.metadata.generation = 2;
+  current.spec.replicas = 2;
+  current.spec.template.metadata = { labels: { app: "web" } };
+  current.spec.template.spec.containers[0].image = fixture.target.image;
+  current.status = { observedGeneration: 2, updatedReplicas: 2, replicas: 2, availableReplicas: 2 };
+  const owner = (kind, metadata) => ({ kind, apiVersion: "apps/v1", name: metadata.name, uid: metadata.uid, controller: true });
+  const rs = {
+    apiVersion: "apps/v1", kind: "ReplicaSet",
+    metadata: { namespace: "example", name: "web-current", uid: "current-rs", ownerReferences: [owner("Deployment", current.metadata)] },
+    spec: { template: structuredClone(current.spec.template) },
+  };
+  rs.spec.template.metadata.labels["pod-template-hash"] = "current";
+  const pods = ["a", "b"].map((suffix) => ({
+    apiVersion: "v1", kind: "Pod",
+    metadata: { namespace: "example", name: `web-${suffix}`, uid: `pod-${suffix}`, ownerReferences: [owner("ReplicaSet", rs.metadata)] },
+    spec: structuredClone(current.spec.template.spec),
+    status: { phase: "Running", conditions: [{ type: "Ready", status: "True" }], containerStatuses: [
+      { name: "web", image: fixture.target.image, ready: true, state: { running: {} } },
+    ] },
+  }));
+  return { current, sets: [rs], pods };
+}
+
 function openssl(cwd, ...args) {
   execFileSync("openssl", args, { cwd, stdio: "pipe" });
 }

@@ -23,7 +23,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: cschneider/session-source-watcher
-          ref: c4cb957ddc7381c3ce43df61534b47c0efe5ed30 # v0.6.14
+          ref: 8a19f3f39654aeba6b8e13291598c91bcdf28de5 # main with the final-sweep contract
           path: .watcher
           persist-credentials: false
       - name: Build the reference SSW CLI
@@ -31,10 +31,14 @@ jobs:
         run: |
           npm ci
           npm run build
+          npm run package:opencode
+          npm run package:copilot
       - name: Check packaged plugin against the fake Kubernetes API
         env:
           SSW_CLI: ${{ github.workspace }}/.watcher/dist/cli/main.js
         run: |
           archive=$(npm pack --silent --pack-destination "$RUNNER_TEMP")
           tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP"
-          SSW_PLUGIN_DIR="$RUNNER_TEMP/package" npm run test:conformance
+          export SSW_PLUGIN_DIR="$RUNNER_TEMP/package"
+          npm run test:conformance
+          npm run test:adapter-smoke

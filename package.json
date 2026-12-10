@@ -1,13 +1,14 @@
 {
   "name": "session-source-watcher-kubernetes",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "private": true,
   "license": "Apache-2.0",
   "type": "module",
   "engines": { "node": ">=22.13.0" },
-  "files": ["plugin.json", "main.mjs", "lib/"],
+  "files": ["plugin.json", "main.mjs", "lib/", "CHANGELOG.md"],
   "scripts": {
     "test": "node --test test/*.test.mjs",
-    "test:conformance": "node test/conformance.mjs"
+    "test:conformance": "node test/conformance.mjs",
+    "test:adapter-smoke": "node test/adapter-smoke.mjs"
   }
 }
