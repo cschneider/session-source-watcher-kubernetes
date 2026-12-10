@@ -52,12 +52,12 @@ async function read(params, signal) {
   let client;
   try {
     if (account !== target.account) throw new KubernetesError("auth", "Read account does not match the Kubernetes target.");
-    const profile = await pinnedProfile(target);
     if (callAllowance === 0) return {
       units: { deployment: { outcome: "partial", items: [] } }, cache: interruptedSample(cache), calls: 0,
     };
     const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(Math.max(0, Math.min(20_000, deadline - Date.now())))]);
-    const result = await budget.run(profile.budgetKey, requestSignal, (beforeRequest) => {
+    const result = await budget.run(target.budgetKey, requestSignal, async (beforeRequest) => {
+      const profile = await pinnedProfile(target, { deadline, signal: requestSignal });
       client = createClient(profile, target.namespace, { deadline, signal: requestSignal, allowance: callAllowance, beforeRequest });
       return observeRollout(client, target, cache, final);
     });
@@ -80,6 +80,16 @@ async function read(params, signal) {
   } catch (error) {
     if (signal.aborted) throw new RpcError(-32800, "Request cancelled.");
     if (!(error instanceof KubernetesError)) throw error;
+    if (error.kind === "auth" || error.kind === "profile-blocked") {
+      // The watcher latches protocol auth failures until manual plugin sign-in.
+      // This is a complete blocker observation, without rollout proof or a terminal state.
+      return {
+        units: { deployment: { outcome: "full", items: [] } },
+        status: rolloutStatus(target, "blocked-stale", error.message),
+        cache: interruptedSample(cache),
+        calls: client?.calls ?? 0,
+      };
+    }
     return {
       units: { deployment: { outcome: "failed", error: error.message } },
       error: { kind: error.kind, message: error.message, ...(error.retryAfterS && { retryAfterS: error.retryAfterS }) },
@@ -113,7 +123,6 @@ const handlers = new Map(Object.entries({
       const key = fleetKey(locator.id);
       return { account: key, budgetKey: key };
     }
-    try { await pinnedProfile(target); } catch (error) { throw new RpcError(-32010, error.message); }
     return { account: target.account, budgetKey: target.budgetKey };
   },
   read,
@@ -193,7 +202,7 @@ async function interactive([command, ...args]) {
     for (const [index, target] of targets.entries()) console.log(`#${index + 1} ${targetName(target)}`);
     return;
   }
-  const usage = "register --kubeconfig <absolute JSON path> --context <context> --namespace <namespace> --deployment <name> (--container <name> --image <reference> | --template-conditions <absolute JSON path>) [--min-generation <number>]";
+  const usage = "register [--kubeconfig <absolute path>] --context <context> --namespace <namespace> --deployment <name> (--container <name> --image <reference> | --template-conditions <absolute JSON path>) [--min-generation <number>]";
   if (command !== "register") throw new Error(`Usage: ${usage}`);
   const options = Object.fromEntries(["kubeconfig", "context", "namespace", "deployment", "container", "image", "template-conditions", "min-generation"]
     .map((key) => [key, { type: "string", multiple: true }]));

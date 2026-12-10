@@ -4,37 +4,27 @@ An opt-in [protocol 1 source plugin](https://github.com/cschneider/session-sourc
 
 ## Install and register
 
-Requires Session Source Watcher **0.6.15 or later** and Node.js 22.13 or later on macOS or Linux. The plugin has no runtime dependencies. Download `session-source-watcher-kubernetes-1.1.0.tgz` from the [v1.1.0 release](https://github.com/cschneider/session-source-watcher-kubernetes/releases/tag/v1.1.0), extract it, and run `ssw plugin install ./package` from the directory containing the extracted `package` directory. From a checkout, use `ssw plugin install .`; to build the standalone artifact, run `npm pack`.
+Requires Session Source Watcher **0.6.15 or later**, Node.js 22.13 or later, and `kubectl` on macOS or Linux. Install this version from a checkout with `ssw plugin install .`, or run `npm pack`, extract the archive, and install the extracted directory with `ssw plugin install ./package`.
 
-Use a private JSON kubeconfig with an explicit HTTPS server, embedded CA, and embedded client certificate and key. Use a Kubernetes API endpoint configured to authenticate that client certificate and grant the certificate principal read-only permissions. An existing kubeconfig with this authentication method can be exported to JSON without contacting the cluster:
-
-```sh
-umask 077
-kubectl --kubeconfig /absolute/path/to/source-config --context example-context \
-  config view --minify --flatten --raw -o json > /absolute/path/to/watcher-config.json
-```
-
-Use a fresh output file that only your account can read (mode `0600`). Treat it as a credential. Then register the exact intent:
+Use the same trusted kubeconfig and authentication you use with `kubectl`. By default, registration records the kubeconfig paths from `KUBECONFIG` or `~/.kube/config`; pass `--kubeconfig /absolute/path/to/config` to select one file. YAML and JSON both work. Register the exact context and namespace:
 
 ```sh
 ssw plugin run kubernetes register \
-  --kubeconfig /absolute/path/to/watcher-config.json --context example-context \
+  --context example-context \
   --namespace example --deployment web --container web \
   --image registry.example.invalid/web:v2 --min-generation 12
 ```
 
-Omit `--min-generation` if there is no minimum. Use an explicit tag or digest; a digest identifies an immutable artifact. Submit the printed URL through the watcher's normal `watch_add` when you want to observe it. A target record pins the current Deployment UID, API origin, CA and client certificate. Identical registrations reuse the same URL. A changed image, minimum generation, credential pin, or Deployment UID gives a different URL. Register again after intentional certificate rotation or Deployment replacement; existing URLs remain bound to their original identity.
+Omit `--min-generation` if there is no minimum. Use an explicit tag or digest; a digest identifies an immutable artifact. Submit the printed URL through the watcher's normal `watch_add` when you want to observe it. Registration pins the resolved absolute `kubectl` path, selected kubeconfig paths, API origin and Deployment UID. Identical registrations reuse the same URL. Credentials can rotate within the selected kubeconfig. Register and enroll again if the Deployment is replaced, the intended API origin changes, or you move the `kubectl` binary. Targets registered before 1.2.0 must be registered and enrolled again to pin `kubectl`.
 
 ### Register and watch a fleet
 
-Fleet support is available from the checkout (`ssw plugin install .`). The v1.0.0 archive supports individual Deployments.
-
-Save an owner-only JSON file (mode `0600`) with an explicit target list. Each member needs an absolute kubeconfig path and the exact context, namespace, Deployment and regular container. Contexts may refer to different API origins. Supply one exact image for the fleet:
+Save an owner-only JSON file (mode `0600`) with an explicit target list. Each member needs the exact context, namespace, Deployment and regular container, with an optional absolute `kubeconfig` path. Contexts may refer to different API origins. Supply one exact image for the fleet:
 
 ```json
 [
-  { "kubeconfig": "/absolute/path/to/watcher-config.json", "context": "east", "namespace": "web", "deployment": "frontend", "container": "app" },
-  { "kubeconfig": "/absolute/path/to/watcher-config.json", "context": "west", "namespace": "web", "deployment": "frontend", "container": "app" }
+  { "context": "east", "namespace": "web", "deployment": "frontend", "container": "app" },
+  { "context": "west", "namespace": "web", "deployment": "frontend", "container": "app" }
 ]
 ```
 
@@ -43,7 +33,7 @@ ssw plugin run kubernetes register-fleet --targets /absolute/path/to/fleet.json 
   --image registry.example.invalid/web:v2
 ```
 
-Register at most 100 distinct targets. Repeat entries for the same context, API origin, namespace, Deployment and container collapse into one; conflicting credentials for a duplicate are rejected. Registration pins every target with one Deployment GET each, in series. If any target cannot be pinned, registration fails without publishing a fleet URL. Identical selections, pins, image and timeout give the same URL regardless of list order. The plugin never reads Git, discovers extra targets, or changes the registered list.
+Register at most 100 distinct targets. Repeat entries for the same context, API origin, namespace, Deployment and container collapse into one; conflicting kubeconfig selections for a duplicate are rejected. Registration pins every target with one Deployment GET each, in series. If any target cannot be pinned, registration fails without publishing a fleet URL. Identical selections, pins, image and timeout give the same URL regardless of list order. The plugin never reads Git, discovers extra targets, or changes the registered list.
 
 Enroll the returned `k8s-fleet://fleet/<id>` URL with `watch_add`. This creates **one** watch. The panel reports, for example, `10/79 verified · 4 rolling out · 65 waiting · 0 blocked/stale`. Counts always sum to the fixed list size. Progress is quiet in chat; new blockers and targets stalled for 20 minutes are reported through the `state` category. Evidence age is tracked per target; observations older than 30 minutes no longer count as verified. An unreadable target stays in the denominator.
 
@@ -67,7 +57,7 @@ For a rollout that keeps the same images, use `--template-conditions` with an ab
 
 ```sh
 ssw plugin run kubernetes register \
-  --kubeconfig /absolute/path/to/watcher-config.json --context example-context \
+  --context example-context \
   --namespace example --deployment web --template-conditions /absolute/path/to/conditions.json
 
 ssw plugin run kubernetes register-fleet --targets /absolute/path/to/fleet.json \
@@ -87,15 +77,15 @@ The single watch reports **Template applied** when the Deployment meets the cond
 
 ## Authentication, access and bounds
 
-- The plugin uses the explicitly named context and namespace. It has no fallback to `KUBECONFIG`, `current-context`, or a context's default namespace. It supports direct TLS with client certificates; it does not run credential commands, use bearer tokens or proxies, or allow TLS verification overrides. It pins the selected certificate rather than asking the server for identity via a POST.
-- The client exposes only namespaced GET of the selected Deployment and selector-bounded LIST of ReplicaSets and Pods. Registration only uses the Deployment GET. Kubernetes RBAC grants LIST over the namespace, even though the plugin narrows each request with a label selector. No cluster-wide list or workload mutation is needed.
-- Requests use the configured origin, verify TLS with the configured CA and hostname, and never follow redirects. Clients cap calls at 12 per read (or the watcher's lower allowance), responses at 1 MiB, list scans at 5 pages of 100 items per kind and network work at 20 seconds. A scan that hits its page or call limit returns incomplete coverage. A fleet read attempts at most three targets, with up to five seconds per target, and processes ordinary reads from least recently attempted to most recently attempted. Fleet reads are spaced at least ten seconds apart except for the watcher's immediate final confirmation.
-- The plugin shares a rolling 600-call budget per API origin per hour across all active fleet and individual watches, regardless of kubeconfig, credential or namespace. Samples of the same origin queue in arrival order, and throttling pauses only the affected origin. Charged calls and `Retry-After` survive plugin restarts. A large fleet concentrated on one origin can take longer or expire if available quota cannot keep all evidence fresh.
-- Failures describe the category (credential, RBAC, missing Deployment or API, throttling, transport, or invalid response). Raw Kubernetes objects, server error bodies and credentials are not emitted. Local target records contain only the selection, resource UID and pins; certificates and private keys stay in the selected kubeconfig.
+- The plugin invokes the pinned `kubectl` directly, using `--context` and `-n` every time. It relies on the selected kubeconfig for authentication and TLS, including any credential helpers configured there. Use only a kubeconfig and binary you trust. The plugin disables `kuberc` defaults so the user's separate preference file cannot modify the generated arguments.
+- Workload commands are limited to namespaced `get deployment/<name>` and `get replicasets` / `get pods` with the Deployment's label selector. Only fixed flags and validated selection fields are passed. A local `kubectl config view` reads only the server address to check the pinned API origin and share its budget. Kubernetes RBAC grants LIST over the namespace; the plugin narrows each workload list with a label selector. No cluster-wide workload list or mutation is needed.
+- Reads are capped at 12 workload commands (or the watcher's lower allowance), with a 1 MiB output limit per command, a maximum of 500 items per list, and a 20-second read deadline. The plugin uses `--chunk-size=0` so each selector-bounded list is one list request, without hidden pagination. Over-limit or incomplete lists cannot verify a rollout. Each process has a request timeout, a hard deadline and no terminal or stdin. A fleet read processes up to three targets in series, with at most five seconds per target. Fleet reads are spaced at least ten seconds apart except for the watcher's immediate final confirmation.
+- The rolling budget is 600 workload commands per API origin per hour across all active fleet and individual watches. `kubectl` may also perform API discovery and authentication. Samples of the same origin queue in arrival order, and throttling pauses only the affected origin. Charged calls and cooldowns survive plugin restarts. A large fleet concentrated on one origin can take longer or expire if the available quota cannot keep all evidence fresh.
+- Failures describe the category (credential, RBAC, missing Deployment or API, throttling, transport, or invalid response). The plugin does not emit raw command output or credentials. If the watch shows **Login expired — run kubectl once to sign in again**, run `kubectl --context example-context -n example get deployment/web` in your terminal, using the same kubeconfig. The watch stays open and resumes after successful polls. Credential helpers must be able to use that login without further interaction.
 
 ## Test against fixtures
 
-Requires OpenSSL for disposable test certificates. The fake Kubernetes API binds to loopback, uses HTTPS with mutual TLS, and records the requests. The conformance command installs, registers, and checks the plugin inside a temporary watcher state directory; it doesn't need a cluster or existing watcher state.
+Tests put a fake `kubectl` on `PATH`. It checks the generated arguments and uses a loopback fixture API, without a real cluster or existing kubeconfig. The conformance command installs, registers, and checks the plugin inside a disposable watcher state directory.
 
 ```sh
 npm test

@@ -1,5 +1,13 @@
 # Release notes
 
+## 1.2.0 (unreleased)
+
+**Minimum compatible Session Source Watcher: 0.6.15.** Requires `kubectl` on `PATH` when registering.
+
+- Register a Deployment or fleet against a normal kubeconfig, including YAML and exec-based authentication. The plugin pins the `kubectl` path and uses the selected context and namespace for bounded read-only requests.
+- Expired sign-ins block verification without closing the watch. Sign in with `kubectl` in your terminal; the watch resumes on successful reads.
+- Targets registered before this version need to be registered and enrolled again to pin `kubectl`.
+
 ## 1.1.0
 
 **Minimum compatible Session Source Watcher: 0.6.15.**

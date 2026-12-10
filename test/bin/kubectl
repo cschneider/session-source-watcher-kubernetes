@@ -1,0 +1,90 @@
+#!/usr/bin/env node
+// SPDX-License-Identifier: Apache-2.0
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { get } from "node:http";
+import { delimiter } from "node:path";
+
+const argv = process.argv.slice(2);
+const [contextFlag, context, namespaceFlag, namespace, timeoutFlag, ...args] = argv;
+assert.equal(contextFlag, "--context");
+assert.equal(namespaceFlag, "-n");
+assert.match(namespace, /^[a-z0-9-]+$/);
+assert.match(timeoutFlag, /^--request-timeout=[1-9]\d{0,3}ms$/);
+assert.ok(Number(timeoutFlag.slice(18, -2)) <= 5000);
+assert.ok(!process.stdin.isTTY && !process.stdout.isTTY && !process.stderr.isTTY);
+assert.equal(process.env.KUBECTL_KUBERC, "false");
+const configFlag = args[0]?.startsWith("--kubeconfig=") ? args.shift() : undefined;
+const files = configFlag ? [configFlag.slice("--kubeconfig=".length)] : process.env.KUBECONFIG.split(delimiter);
+let server;
+for (const file of files) {
+  let config;
+  try { config = JSON.parse(readFileSync(file, "utf8")); } catch (error) {
+    if (error.code === "ENOENT") continue;
+    throw error;
+  }
+  const selected = config.contexts.find(({ name }) => name === context)?.context;
+  if (!selected) continue;
+  server = config.clusters.find(({ name }) => name === selected.cluster)?.cluster.server;
+  break;
+}
+if (!server) {
+  console.error("error: cannot locate context (fake-kubectl-sensitive-stderr)");
+  process.exit(1);
+}
+if (args[0] === "config") {
+  assert.deepEqual(args, ["config", "view", "--minify", "-o", "jsonpath={.clusters[0].cluster.server}"]);
+  process.stdout.write(server);
+} else {
+  const [verb, resource, format, json, labelFlag, selector, chunk] = args;
+  assert.equal(verb, "get");
+  assert.equal(format, "-o");
+  assert.equal(json, "json");
+  let endpoint;
+  let name;
+  if (resource.startsWith("deployment/")) {
+    assert.equal(args.length, 4);
+    name = resource.slice("deployment/".length);
+    assert.match(name, /^[a-z0-9.-]+$/);
+    endpoint = new URL(`/apis/apps/v1/namespaces/${namespace}/deployments/${name}`, server);
+  } else {
+    assert.equal(args.length, 7);
+    assert.ok(resource === "replicasets" || resource === "pods");
+    assert.equal(labelFlag, "-l");
+    assert.ok(selector);
+    assert.equal(chunk, "--chunk-size=0");
+    const api = resource === "pods" ? "/api/v1" : "/apis/apps/v1";
+    endpoint = new URL(`${api}/namespaces/${namespace}/${resource}`, server);
+    endpoint.searchParams.set("labelSelector", selector);
+  }
+  const req = get(endpoint, { headers: { "x-fake-kubectl-args": JSON.stringify(argv) } }, async (response) => {
+    const chunks = [];
+    for await (const chunk of response) chunks.push(chunk);
+    const input = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    if (input?.fakeStderr) console.error(input.fakeStderr);
+    if (input?.hang) {
+      setInterval(() => {}, 30_000);
+      return;
+    }
+    if (response.statusCode !== 200) {
+      const errors = {
+        401: "error: You must be logged in to the server (Unauthorized)",
+        403: "Error from server (Forbidden): access denied",
+        404: name && input?.details?.name === name ? `Error from server (NotFound): deployments.apps "${name}" not found` :
+          "error: the server doesn't have a resource type",
+        429: `Error from server (TooManyRequests): retry after ${response.headers["retry-after"] ?? 60} seconds`,
+      };
+      console.error(errors[response.statusCode] ?? "error: fake Kubernetes API failure", "fake-kubectl-sensitive-stderr");
+      process.exitCode = 1;
+      return;
+    }
+    if (input?.raw !== undefined) process.stdout.write(input.raw);
+    else if (!name && input.kind?.endsWith("List") && !input.metadata?.continue) {
+      process.stdout.write(JSON.stringify({ kind: "List", apiVersion: "v1", metadata: {}, items: input.items }));
+    } else process.stdout.write(JSON.stringify(input));
+  });
+  req.on("error", () => {
+    console.error("Unable to connect to the server: dial tcp fake-kubectl-sensitive-stderr");
+    process.exitCode = 1;
+  });
+}
