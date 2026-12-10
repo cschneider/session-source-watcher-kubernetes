@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { execFile, fork } from "node:child_process";
 import { EventEmitter, on, once } from "node:events";
-import { copyFile, mkdir, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { setTimeout } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
@@ -317,6 +317,32 @@ try {
   assert.equal(expiryMessages.length, 1, adapters[0].messages().join("\n"));
   assert.match(expiryMessages[0], /Still unverified \(fleet target numbers\): 1\./);
   console.log("Fleet smoke passed: fixed denominator, quiet progress, restart and rejected final sample, one success each, and a distinct expiry summary.");
+
+  let signedIn = true;
+  fixture.respond = () => signedIn ? { body: current } : { status: 401 };
+  const loginUrl = (await ssw("plugin", "run", "kubernetes", "register", "--kubeconfig", kubeconfig, "--context", context,
+    "--namespace", namespace, "--deployment", name, "--container", container, "--image", "example.invalid/web:v3")).split("\n")[0];
+  signedIn = false;
+  await Promise.all(adapters.map((adapter) => adapter.tool("add", { source: loginUrl, reason: "Synthetic login recovery" })));
+  clock.advance(300_000);
+  await collect();
+  for (const adapter of adapters) assert.match(await adapter.tool("list", {}), /Login expired — run kubectl once to sign in again/);
+  assert.equal((await states()).filter((state) => state === "active").length, 2);
+
+  signedIn = true;
+  for (let i = 0; i < 2; i++) { clock.advance(300_000); await collect(); }
+  const privateData = /fake-kubectl-sensitive-stderr|fake-kubeconfig-token/;
+  for (const adapter of adapters) {
+    const list = await adapter.tool("list", {});
+    assert.match(list, /Waiting for exact image.*example\/web/);
+    assert.doesNotMatch(list, /Login expired/);
+    assert.doesNotMatch(adapter.messages().join("\n"), privateData);
+  }
+  const entries = await readdir(process.env.SSW_STATE_DIR, { recursive: true, withFileTypes: true });
+  for (const entry of entries.filter((entry) => entry.isFile())) {
+    assert.doesNotMatch(await readFile(join(entry.parentPath, entry.name), "utf8"), privateData);
+  }
+  console.log("kubectl smoke passed: both adapters show the expired login, keep watches active and recover without exposing credentials or stderr.");
 } finally {
   await Promise.allSettled(adapters.map((adapter) => adapter.close()));
   await daemon?.stop();

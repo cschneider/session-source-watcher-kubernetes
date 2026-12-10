@@ -50,7 +50,7 @@ test("79 fixed targets, duplicate inputs, concurrent fleets, cooldown and revers
     assert.equal(counts[0] + counts[2] + counts[3] + counts[4], counts[1]);
     return result;
   };
-  for (const member of a.values()) member.error = { status: 429, headers: { "retry-after": "60" }, body: {} };
+  for (const member of a.values()) member.error = { status: 429, headers: { "retry-after": "60" }, body: {}, delay: 80 };
   first.calls.length = second.calls.length = 0;
   const firstResults = await Promise.all([read(big), read(small)]);
   assert.equal(first.calls.length, 1, "same-origin requests from both fleets respect Retry-After");
@@ -119,6 +119,7 @@ test("79 fixed targets, duplicate inputs, concurrent fleets, cooldown and revers
   for (const api of [first, second]) {
     assert.ok(api.calls.length <= 600, "per-origin quota covers all namespaces and both fleets");
     assert.ok(api.calls.every(({ method }) => method === "GET"));
+    assert.equal(api.peakRequests, 1, "concurrent fleet reads serialize kubectl requests to the same API origin");
   }
 });
 

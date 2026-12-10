@@ -3,24 +3,23 @@ import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
 import { readFile, stat, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { createClient, MAX_PAGES } from "../lib/client.mjs";
-import { loadProfile } from "../lib/profile.mjs";
-import { idFromUrl, keyFor, register, TYPE } from "../lib/targets.mjs";
+import { createClient, MAX_LIST_ITEMS } from "../lib/client.mjs";
+import { idFromUrl, keyFor, loadTarget, prepareTarget, register, saveRecord, TYPE } from "../lib/targets.mjs";
 import { converged, deployment, deploymentPath, fakeApi, podsPath, replicaSetsPath } from "./fake-api.mjs";
 import { conditions, setTemplate } from "./template-fixture.mjs";
 
 const main = fileURLToPath(new URL("../main.mjs", import.meta.url));
 const exec = promisify(execFile);
 
-function rpc(t, fixture) {
+function rpc(t, fixture, env = {}) {
   const child = spawn(process.execPath, [main], {
     stdio: ["pipe", "pipe", "inherit"],
-    env: { ...process.env, SSW_PLUGIN_MODE: "daemon", SSW_PLUGIN_STATE_DIR: fixture.state },
+    env: { ...process.env, ...env, SSW_PLUGIN_MODE: "daemon", SSW_PLUGIN_STATE_DIR: fixture.state },
   });
   const closed = once(child, "close");
   const lines = createInterface({ input: child.stdout });
@@ -69,12 +68,12 @@ test("target registration and RPC reads", { timeout: 15_000 }, async (t) => {
       env: { ...process.env, SSW_PLUGIN_MODE: "interactive", SSW_PLUGIN_STATE_DIR: state },
     });
     assert.equal(cli.stdout.trim(), url);
-    assert.ok(fixture.calls.every(({ method, path, identity }) => method === "GET" && path === deploymentPath && identity === "alice"));
+    assert.ok(fixture.calls.every(({ method, path }) => method === "GET" && path === deploymentPath));
 
     const id = idFromUrl(url);
     const record = join(state, "targets", `${id}.json`);
     assert.equal((await stat(record)).mode & 0o777, 0o600);
-    assert.doesNotMatch(await readFile(record, "utf8"), /client-key|client-certificate|certificate-authority/);
+    assert.doesNotMatch(await readFile(record, "utf8"), /fake-kubeconfig-token/);
     const plugin = rpc(t, fixture);
     const { version } = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"));
     assert.match((await plugin.request("initialize", { daemonVersion: "0.6.14" })).error.message, /requires.*0\.6\.15/);
@@ -99,13 +98,14 @@ test("target registration and RPC reads", { timeout: 15_000 }, async (t) => {
     assert.equal(noBudget.units.deployment.outcome, "partial");
     assert.equal(noBudget.calls, 0);
 
-    await fixture.writeConfig(await fixture.config("bob"));
+    const changed = await fixture.config();
+    changed.clusters[0].cluster.server = "http://127.0.0.1:1";
+    await fixture.writeConfig(changed);
     const beforeMismatch = fixture.calls.length;
     const mismatch = (await plugin.request("read", params)).result;
-    assert.equal(mismatch.error.kind, "auth");
+    assert.match(mismatch.status.summary, /API origin changed/);
     assert.equal(mismatch.calls, 0);
-    assert.equal(fixture.calls.length, beforeMismatch, "never send a request using a different identity");
-    assert.equal((await plugin.request("resolveAccount", { type: TYPE, locator })).error.code, -32010);
+    assert.equal(fixture.calls.length, beforeMismatch, "never send a Deployment request to an unregistered API origin");
     await fixture.writeConfig(await fixture.config());
 
     fixture.respond = () => ({ body: { ...deployment, metadata: { ...deployment.metadata, uid: "replacement" } } });
@@ -124,6 +124,33 @@ test("target registration and RPC reads", { timeout: 15_000 }, async (t) => {
   } finally {
     await fixture.close();
   }
+});
+
+test("kubectl and the normal kubeconfig selection are pinned at registration, and old locators request re-registration", async (t) => {
+  const fixture = await fakeApi();
+  t.after(() => fixture.close());
+  const configList = [join(fixture.dir, "absent"), fixture.kubeconfig].join(delimiter);
+  const { stdout } = await exec(process.execPath, [main, "register", "--context", "test",
+    "--namespace", "example", "--deployment", "web", "--container", "web", "--image", fixture.target.image], {
+    env: { ...process.env, KUBECONFIG: configList, SSW_PLUGIN_MODE: "interactive", SSW_PLUGIN_STATE_DIR: fixture.state },
+  });
+  const id = idFromUrl(stdout.trim());
+  const target = await loadTarget(fixture.state, id);
+  assert.equal(target.kubeconfigEnv, configList);
+  assert.match(target.kubectl, /\/test\/bin\/kubectl$/);
+  const plugin = rpc(t, fixture, { PATH: [dirname(process.execPath), "/usr/bin", "/bin"].join(delimiter),
+    KUBECONFIG: "/does-not-exist" });
+  const params = { type: TYPE, locator: { id }, key: keyFor(id), account: target.account, dueUnits: ["deployment"], deadline: Date.now() + 10_000 };
+  assert.equal((await plugin.request("read", params)).result.status.state, "waiting-for-image");
+
+  const { kubectl, kubeconfigEnv, ...base } = await loadTarget(fixture.state, idFromUrl(await register(fixture.state, fixture.target)));
+  const old = await saveRecord(fixture.state, "targets", base, loadTarget);
+  const before = fixture.calls.length;
+  const legacy = (await plugin.request("read", { ...params, locator: { id: old }, key: keyFor(old), account: base.account })).result;
+  assert.match(legacy.status.summary, /Register this target again/);
+  assert.equal(legacy.terminal, undefined);
+  assert.equal(fixture.calls.length, before);
+  await plugin.close();
 });
 
 test("template watches separate same-image intent from ready Pods and report a preexisting match", { timeout: 15_000 }, async (t) => {
@@ -234,10 +261,10 @@ test("exact image evidence is consecutive, sweep-fenced and independent of the p
   }
   function serve({ current, sets, pods }, { reread = current, partial, apiError } = {}) {
     let deploymentReads = 0;
-    fixture.respond = ({ path, query }) => {
+    fixture.respond = ({ path }) => {
       if (path === deploymentPath) return { body: (++deploymentReads % 2 ? current : reread) };
       if (apiError && path === podsPath) return { status: 503 };
-      const continuation = path === partial ? String(Number(query.get("continue")) + 1) : "";
+      const continuation = path === partial ? "incomplete" : "";
       return { body: path === replicaSetsPath ? fixture.list("ReplicaSetList", sets, continuation) : fixture.list("PodList", pods, continuation) };
     };
   }
@@ -361,99 +388,75 @@ test("exact image evidence is consecutive, sweep-fenced and independent of the p
   assert.equal((await sample({ cache: nominated.cache, final: true })).status.label, "Rollout verified");
 });
 
-test("client allows only scoped GETs, bounds pagination and classifies failures", { timeout: 15_000 }, async () => {
+test("kubectl receives only scoped GETs, bounds output and maps errors without exposing stderr", { timeout: 15_000 }, async () => {
   const fixture = await fakeApi();
   try {
-    const { calls, list, kubeconfig } = fixture;
-    const profile = await loadProfile(kubeconfig, "test");
+    const { calls, list } = fixture;
+    const { profile } = await prepareTarget(fixture.target);
     const client = (options = {}) => createClient(profile, "example", { deadline: Date.now() + 5000, ...options });
     const selector = { matchLabels: { app: "web" }, matchExpressions: [{ key: "tier", operator: "In", values: ["public"] }] };
     await assert.rejects(client().getDeployment("../secrets"));
     assert.throws(() => createClient(profile, "../../secrets", {}));
     await assert.rejects(client().listReplicaSets({}));
     await assert.rejects(client().listPods({ matchLabels: { app: "web,all=yes" } }));
+    await assert.rejects(register(fixture.state, { ...fixture.target, context: "test\0--all-namespaces" }));
     assert.equal(calls.length, 0);
 
-    const token = "example&labelSelector=overridden/+/=\n";
-    fixture.respond = ({ path, query }) => {
-      const continuation = query.get("continue");
-      return { body: list(path === podsPath ? "PodList" : "ReplicaSetList", [{ metadata: { uid: continuation ? "second" : "first" } }], continuation ? "" : token) };
-    };
-    for (const [path, method] of [[podsPath, "listPods"], [replicaSetsPath, "listReplicaSets"]]) {
-      const start = calls.length;
+    fixture.respond = ({ path }) => ({ body: list(path === podsPath ? "PodList" : "ReplicaSetList", [{ metadata: { uid: "first" } }]) });
+    for (const [path, method, resource] of [[podsPath, "listPods", "pods"], [replicaSetsPath, "listReplicaSets", "replicasets"]]) {
       const result = await client()[method](selector);
       assert.equal(result.complete, true);
-      assert.equal(result.items.length, 2);
-      const pages = calls.slice(start);
-      assert.equal(pages.length, 2);
-      for (const page of pages) {
-        assert.equal(page.method, "GET");
-        assert.equal(page.path, path);
-        assert.equal(page.query.get("labelSelector"), "app=web,tier in (public)");
-        assert.equal(page.query.get("limit"), "100");
-      }
-      assert.equal(pages[1].query.get("continue"), token);
+      assert.equal(result.items.length, 1);
+      const call = calls.at(-1);
+      assert.equal(call.method, "GET");
+      assert.equal(call.path, path);
+      assert.deepEqual(call.args.slice(6), ["get", resource, "-o", "json", "-l", "app=web,tier in (public)", "--chunk-size=0"]);
     }
 
-    fixture.respond = ({ query }) => ({ body: list("PodList", [], String(Number(query.get("continue")) + 1)) });
-    const pageBound = client();
-    assert.equal((await pageBound.listPods(selector)).complete, false);
-    assert.equal(pageBound.calls, MAX_PAGES);
+    fixture.respond = () => ({ body: list("PodList", new Array(MAX_LIST_ITEMS + 1).fill({})) });
+    const itemBound = client();
+    assert.deepEqual(await itemBound.listPods(selector), { complete: false, items: [] });
+    assert.equal(itemBound.calls, 1);
     const budget = client({ allowance: 1 });
     assert.equal((await budget.listPods(selector)).complete, false);
     await assert.rejects(budget.getDeployment("web"), /allowance/);
     assert.equal(budget.calls, 1);
-    fixture.respond = () => ({ body: list("PodList", [], "repeated") });
-    await assert.rejects(client().listPods(selector), { kind: "server", message: /invalid list page/ });
-    fixture.respond = () => ({ status: 410 });
-    await assert.rejects(client().listPods(selector), { kind: "server", message: /continuation/ });
+    fixture.respond = () => ({ body: list("PodList", [], "continuation") });
+    assert.equal((await client().listPods(selector)).complete, false);
+    fixture.respond = () => ({ body: { kind: "Unexpected", apiVersion: "v1", items: [] } });
+    await assert.rejects(client().listPods(selector), { kind: "server", message: /invalid resource list/ });
 
     for (const [status, kind, message, body, headers] of [
       [401, "auth", /expired/], [403, "server", /RBAC/],
       [404, "not-found", /not found/, { kind: "Status", reason: "NotFound", details: { name: "web" } }],
       [404, "server", /API endpoint/], [429, "rate-limit", /rate limited/, undefined, { "retry-after": "45" }],
-      [503, "server", /HTTP 503/], [302, "server", /redirects/, undefined, { location: podsPath }],
+      [503, "server", /could not read/],
+      [500, "network", /TLS/, { fakeStderr: "Unable to connect to the server: x509: certificate has expired or is not yet valid" }],
+      [500, "auth", /run kubectl once/, { fakeStderr: "error: getting credentials: exec: executable failed with exit code 1" }],
     ]) {
       const start = calls.length;
       fixture.respond = () => ({ status, body: { message: "synthetic private data", ...body }, headers });
       await assert.rejects(client().getDeployment("web"), (error) => {
         assert.equal(error.kind, kind);
         assert.match(error.message, message);
-        assert.doesNotMatch(error.message, /private data/);
+        assert.doesNotMatch(error.message, /private data|fake-kubectl-sensitive-stderr/);
         if (status === 429) assert.equal(error.retryAfterS, 45);
         return true;
       });
       assert.equal(calls.length - start, 1, "no retries or redirects");
     }
-    fixture.respond = () => ({ body: { manifest: "x".repeat(1024 * 1024) } });
+    fixture.respond = () => ({ body: { raw: "fake-kubectl-sensitive-stderr".repeat(100_000) } });
     await assert.rejects(client().getDeployment("web"), { kind: "server", message: /byte limit/ });
+    fixture.respond = () => ({ body: { raw: "fake-kubectl-sensitive-stderr" } });
+    await assert.rejects(client().getDeployment("web"), { kind: "server", message: "kubectl returned invalid JSON." });
     fixture.respond = () => ({ body: { ...deployment, metadata: { ...deployment.metadata, namespace: "different" } } });
     await assert.rejects(client().getDeployment("web"), { kind: "server", message: /invalid Deployment/ });
     fixture.respond = () => undefined;
-    await assert.rejects(client({ deadline: Date.now() + 150 }).getDeployment("web"), { kind: "network", message: /deadline/ });
-
-    const wrongHost = await fixture.config();
-    wrongHost.clusters[0].cluster.server = wrongHost.clusters[0].cluster.server.replace("127.0.0.1", "127.0.0.2");
-    await fixture.writeConfig(wrongHost);
-    const unknownEndpoint = await loadProfile(kubeconfig, "test");
-    await assert.rejects(createClient(unknownEndpoint, "example", { deadline: Date.now() + 1000 }).getDeployment("web"), { kind: "network" });
-    const untrusted = await fixture.config();
-    untrusted.clusters[0].cluster["certificate-authority-data"] = (await readFile(join(fixture.dir, "alice.pem"))).toString("base64");
-    await fixture.writeConfig(untrusted);
-    const untrustedProfile = await loadProfile(kubeconfig, "test");
-    const beforeTlsFailure = calls.length;
-    await assert.rejects(createClient(untrustedProfile, "example", { deadline: Date.now() + 1000 }).getDeployment("web"), { kind: "network", message: /TLS/ });
-    assert.equal(calls.length, beforeTlsFailure, "failed TLS verification never reaches HTTP");
-
-    const execConfig = await fixture.config();
-    execConfig.users[0].user.exec = { command: "must-not-run" };
-    await fixture.writeConfig(execConfig);
-    await assert.rejects(loadProfile(kubeconfig, "test"), { kind: "auth" });
-    await assert.rejects(loadProfile(kubeconfig, "ignored"), { kind: "auth" });
-    delete execConfig.users[0].user.exec;
-    execConfig.clusters[0].cluster["insecure-skip-tls-verify"] = true;
-    await fixture.writeConfig(execConfig);
-    await assert.rejects(loadProfile(kubeconfig, "test"), { kind: "auth" });
+    await assert.rejects(client({ deadline: Date.now() + 250 }).getDeployment("web"), { kind: "network", message: /deadline/ });
+    fixture.respond = () => ({ body: { hang: true, fakeStderr: "To sign in, use a browser: fake-kubectl-sensitive-stderr" } });
+    await assert.rejects(client({ deadline: Date.now() + 500 }).getDeployment("web"), {
+      kind: "auth", message: "Login expired — run kubectl once to sign in again",
+    });
   } finally {
     await fixture.close();
   }
