@@ -76,9 +76,10 @@ test("target registration and RPC reads", { timeout: 15_000 }, async (t) => {
     assert.equal((await stat(record)).mode & 0o777, 0o600);
     assert.doesNotMatch(await readFile(record, "utf8"), /client-key|client-certificate|certificate-authority/);
     const plugin = rpc(t, fixture);
+    const { version } = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"));
     assert.match((await plugin.request("initialize", { daemonVersion: "0.6.14" })).error.message, /requires.*0\.6\.15/);
     for (const daemonVersion of ["dev", "0.6.15", "0.7.0", "1.0.0"]) {
-      assert.equal((await plugin.request("initialize", { daemonVersion })).result.version, "1.0.0");
+      assert.equal((await plugin.request("initialize", { daemonVersion })).result.version, version);
     }
     const locator = { id };
     const before = fixture.calls.length;

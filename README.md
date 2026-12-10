@@ -4,7 +4,7 @@ An opt-in [protocol 1 source plugin](https://github.com/cschneider/session-sourc
 
 ## Install and register
 
-Requires Session Source Watcher **0.6.15 or later** and Node.js 22.13 or later on macOS or Linux. The plugin has no runtime dependencies. Download `session-source-watcher-kubernetes-1.0.0.tgz` from the [v1.0.0 release](https://github.com/cschneider/session-source-watcher-kubernetes/releases/tag/v1.0.0), extract it, and run `ssw plugin install ./package` from the directory containing the extracted `package` directory. From a checkout, use `ssw plugin install .`; to build the standalone artifact, run `npm pack`.
+Requires Session Source Watcher **0.6.15 or later** and Node.js 22.13 or later on macOS or Linux. The plugin has no runtime dependencies. Download `session-source-watcher-kubernetes-1.1.0.tgz` from the [v1.1.0 release](https://github.com/cschneider/session-source-watcher-kubernetes/releases/tag/v1.1.0), extract it, and run `ssw plugin install ./package` from the directory containing the extracted `package` directory. From a checkout, use `ssw plugin install .`; to build the standalone artifact, run `npm pack`.
 
 Use a private JSON kubeconfig with an explicit HTTPS server, embedded CA, and embedded client certificate and key. Use a Kubernetes API endpoint configured to authenticate that client certificate and grant the certificate principal read-only permissions. An existing kubeconfig with this authentication method can be exported to JSON without contacting the cluster:
 

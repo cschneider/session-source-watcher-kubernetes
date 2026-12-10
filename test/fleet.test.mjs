@@ -168,7 +168,7 @@ test("stale and unreadable targets remain in the denominator; expiry lists the u
   const failing = members.get("web-001");
   failing.current.spec.template.spec.containers[0].image = "example.invalid/web:before";
   await read();
-  now += 20 * 60_000;
+  now = Math.max(JSON.parse(watch.cache.t0).changedAt, JSON.parse(watch.cache.t1).changedAt) + 20 * 60_000;
   const stalled = await read();
   assert.match(stalled.status.summary, /0\/2 verified · 1 rolling out · 1 waiting · 0 blocked\/stale/);
   assert.equal(stalled.units.fleet.items.filter(({ summary }) => summary.what === "Fleet target stalled").length, 1);
