@@ -9,6 +9,7 @@ import { setTimeout } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { converged, deploymentPath, fakeApi, podsPath, replicaSetsPath } from "./fake-api.mjs";
+import { fleetMembers } from "./fleet-fixture.mjs";
 
 const args = ["SSW_CLI", "SSW_PLUGIN_DIR"].map((name) => {
   assert.ok(process.env[name], `Set ${name} to the built CLI or unpacked plugin.`);
@@ -253,6 +254,66 @@ try {
   await collect();
   assert.equal(fixture.calls.length, before, "removed watches did not read the API");
   console.log("Packaged plugin passed both adapter-host fixtures: enrollment, labels, quiet progress, blocker delivery, restart, one completion per session, reload, rerun, pause and remove.");
+
+  const members = fleetMembers(fixture, 5);
+  const fleetTargets = join(fixture.dir, "fleet.json");
+  await writeFile(fleetTargets, JSON.stringify([...members.values()].map(({ target }) => target)), { mode: 0o600 });
+  const registerFleet = async (...args) => (await ssw("plugin", "run", "kubernetes", "register-fleet", "--targets", fleetTargets,
+    "--image", image, ...args)).split("\n")[0];
+  const fleet = await registerFleet();
+  await Promise.all(adapters.map((adapter) => adapter.tool("add", { source: fleet, reason: "Synthetic fleet" })));
+  assert.deepEqual(await states(), ["active", "active"], "one subscription per adapter, no hidden target watches");
+  const messageCounts = adapters.map((adapter) => adapter.messages().length);
+  const advance = async () => { clock.advance(10_000); await collect(); };
+  await advance();
+  for (const adapter of adapters) assert.match(await adapter.tool("list", {}), /0\/5 verified · 3 rolling out · 2 waiting/);
+  assert.deepEqual(adapters.map((adapter) => adapter.messages().length), messageCounts, "fleet progress is quiet");
+  for (let i = 0; i < 5; i++) await advance();
+  assert.deepEqual(await states(), ["active", "active"], "fleet is still active after the batched verification pass nominates success");
+  for (const adapter of adapters) assert.match(await adapter.tool("list", {}), /5\/5 verified/);
+
+  // The final read prioritizes the oldest member of the completed pass. Derive it
+  // from the fixture's GETs rather than assuming it is first on the fixed target list.
+  const mostRecent = new Map();
+  for (const [i, { path }] of fixture.calls.entries()) {
+    const name = path.match(/\/deployments\/(web-\d+)$/)?.[1];
+    if (name) mostRecent.set(name, i);
+  }
+  const [[oldest]] = [...mostRecent].sort((a, b) => a[1] - b[1]);
+  const revert = members.get(oldest);
+  const original = structuredClone(revert.current);
+  revert.current.metadata.generation++;
+  revert.current.spec.template.spec.containers[0].image = "example.invalid/web:reverted";
+  await daemon.stop();
+  await startDaemon();
+  await Promise.all(adapters.map((adapter) => adapter.reload()));
+  await Promise.all(adapters.map((adapter) => adapter.tool("list", {})));
+  await collect();
+  assert.deepEqual(await states(), ["active", "active"], "a final read after daemon restart rejects a reverted Deployment");
+  for (const adapter of adapters) {
+    assert.match(await adapter.tool("list", {}), /4\/5 verified · 0 rolling out · 0 waiting · 1 blocked\/stale/);
+    assert.match(adapter.messages().join("\n"), /Fleet target blocked.*newer Deployment generation/s, adapter.name);
+    assert.equal(adapter.messages().filter((text) => /Fleet verified/.test(text)).length, 0);
+  }
+
+  revert.current = original;
+  for (let i = 0; i < 15 && (await states()).includes("active"); i++) await advance();
+  assert.deepEqual(await states(), ["completed", "completed"]);
+  await Promise.all(adapters.map((adapter) => adapter.reload()));
+  await Promise.all(adapters.map((adapter) => adapter.tool("list", {})));
+  await advance();
+  for (const adapter of adapters) assert.equal(adapter.messages().filter((text) => /Fleet verified/.test(text)).length, 1);
+
+  const expiry = await registerFleet("--timeout-s", "90");
+  assert.match(await ssw("plugin", "run", "kubernetes", "fleet-targets", expiry), /#1 test: apps-0\/web-000/);
+  members.get("web-000").error = { status: 403, body: {} };
+  await adapters[0].tool("add", { source: expiry, reason: "Synthetic expiry" });
+  for (let i = 0; i < 11; i++) await advance();
+  assert.deepEqual(await states(), ["completed", "completed", "completed"]);
+  const expiryMessages = adapters[0].messages().filter((text) => /Fleet expired/.test(text));
+  assert.equal(expiryMessages.length, 1, adapters[0].messages().join("\n"));
+  assert.match(expiryMessages[0], /Still unverified \(fleet target numbers\): 1\./);
+  console.log("Fleet smoke passed: fixed denominator, quiet progress, restart and rejected final sample, one success each, and a distinct expiry summary.");
 } finally {
   await Promise.allSettled(adapters.map((adapter) => adapter.close()));
   await daemon?.stop();

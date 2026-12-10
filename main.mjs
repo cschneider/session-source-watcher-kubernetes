@@ -2,6 +2,9 @@
 import { parseArgs } from "node:util";
 import { createInterface } from "node:readline";
 import { createClient } from "./lib/client.mjs";
+import { endpointBudget } from "./lib/endpoint-budget.mjs";
+import { readFleet } from "./lib/fleet.mjs";
+import { FLEET_TYPE, FLEET_UNIT, fleetId, fleetKey, fleetUrl, loadFleet, registerFleet, targetName } from "./lib/fleet-registration.mjs";
 import { KubernetesError } from "./lib/profile.mjs";
 import { interruptedSample, observeRollout, rolloutStatus } from "./lib/rollout.mjs";
 import { idFromUrl, keyFor, loadTarget, pinnedProfile, register, TYPE, urlFor } from "./lib/targets.mjs";
@@ -12,6 +15,7 @@ if (!stateDir) {
   console.error("SSW_PLUGIN_STATE_DIR is required; run through ssw plugin.");
   process.exit(2);
 }
+const budget = endpointBudget(stateDir);
 
 class RpcError extends Error {
   constructor(code, message) {
@@ -21,8 +25,8 @@ class RpcError extends Error {
 }
 
 async function targetFor(type, id) {
-  if (type !== TYPE) throw new RpcError(-32602, "Unsupported source type.");
-  try { return await loadTarget(stateDir, id); } catch {
+  if (type !== TYPE && type !== FLEET_TYPE) throw new RpcError(-32602, "Unsupported source type.");
+  try { return await (type === FLEET_TYPE ? loadFleet : loadTarget)(stateDir, id); } catch {
     throw new RpcError(-32602, "Use a locally registered Kubernetes target URL.");
   }
 }
@@ -30,11 +34,19 @@ async function targetFor(type, id) {
 async function read(params, signal) {
   const { type, locator, key, dueUnits, account, deadline, callAllowance, cache = {}, final = false } = params;
   const target = await targetFor(type, locator?.id);
-  if (key !== keyFor(locator.id) || !Array.isArray(dueUnits) || dueUnits.some((unit) => unit !== "deployment") ||
+  const fleet = type === FLEET_TYPE;
+  const expectedKey = (fleet ? fleetKey : keyFor)(locator.id);
+  if (key !== expectedKey || !Array.isArray(dueUnits) || dueUnits.length > 1 || dueUnits.some((unit) => unit !== (fleet ? FLEET_UNIT : "deployment")) ||
       !Number.isSafeInteger(deadline) || (callAllowance !== undefined && (!Number.isSafeInteger(callAllowance) || callAllowance < 0))) {
     throw new RpcError(-32602, "Invalid Kubernetes read parameters.");
   }
   if (!dueUnits.length) return { units: {}, cache: {}, calls: 0 };
+  if (fleet) {
+    if (account !== expectedKey || !Number.isSafeInteger(params.now) || !Number.isSafeInteger(params.startedAt) || params.startedAt > params.now) {
+      throw new RpcError(-32602, "Invalid fleet account or read time.");
+    }
+    return readFleet(target, params, budget, signal, fleetUrl(locator.id));
+  }
   let client;
   try {
     if (account !== target.account) throw new KubernetesError("auth", "Read account does not match the Kubernetes target.");
@@ -42,8 +54,11 @@ async function read(params, signal) {
     if (callAllowance === 0) return {
       units: { deployment: { outcome: "partial", items: [] } }, cache: interruptedSample(cache), calls: 0,
     };
-    client = createClient(profile, target.namespace, { deadline, signal, allowance: callAllowance });
-    const result = await observeRollout(client, target, cache, final);
+    const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(Math.max(0, Math.min(20_000, deadline - Date.now())))]);
+    const result = await budget.run(profile.budgetKey, requestSignal, (beforeRequest) => {
+      client = createClient(profile, target.namespace, { deadline, signal: requestSignal, allowance: callAllowance, beforeRequest });
+      return observeRollout(client, target, cache, final);
+    });
     const status = rolloutStatus(target, result.state, result.detail, result.alreadyMatching);
     return {
       units: { deployment: { outcome: result.outcome, items: [] } },
@@ -78,15 +93,22 @@ const handlers = new Map(Object.entries({
     if (daemonVersion !== "dev" && !(major > 0 || (major === 0 && (minor > 6 || (minor === 6 && patch >= 15))))) {
       throw new RpcError(-32000, "Kubernetes rollout verification requires Session Source Watcher 0.6.15 or later.");
     }
-    return { name: manifest.name, version: manifest.version, sources: [TYPE] };
+    return { name: manifest.name, version: manifest.version, sources: manifest.sources.map(({ type }) => type) };
   },
   async canonicalize({ type, url }) {
-    const id = idFromUrl(url);
+    const fleet = type === FLEET_TYPE;
+    const id = (fleet ? fleetId : idFromUrl)(url);
     await targetFor(type, id);
-    return { key: keyFor(id), locator: { id }, url: urlFor(id) };
+    return { key: (fleet ? fleetKey : keyFor)(id), locator: { id }, url: (fleet ? fleetUrl : urlFor)(id) };
   },
   async resolveAccount({ type, locator }) {
     const target = await targetFor(type, locator?.id);
+    if (type === FLEET_TYPE) {
+      // The daemon can reserve against only one key per read. Charge the real origins
+      // in the plugin, sharing the ledger with every fleet and single-target read.
+      const key = fleetKey(locator.id);
+      return { account: key, budgetKey: key };
+    }
     try { await pinnedProfile(target); } catch (error) { throw new RpcError(-32010, error.message); }
     return { account: target.account, budgetKey: target.budgetKey };
   },
@@ -140,6 +162,24 @@ function daemon() {
 }
 
 async function interactive([command, ...args]) {
+  if (command === "register-fleet") {
+    const { values } = parseArgs({ args, options: {
+      targets: { type: "string", multiple: true }, image: { type: "string", multiple: true }, "timeout-s": { type: "string", multiple: true },
+    } });
+    if (!values.targets || !values.image || Object.values(values).some((value) => value.length !== 1) ||
+        (values["timeout-s"] && !/^[1-9][0-9]*$/.test(values["timeout-s"][0]))) {
+      throw new Error("Usage: register-fleet --targets <absolute JSON path> --image <reference> [--timeout-s <seconds>]");
+    }
+    const timeout = values["timeout-s"]?.[0];
+    console.log(await registerFleet(stateDir, values.targets[0], values.image[0], timeout === undefined ? undefined : Number(timeout)));
+    return;
+  }
+  if (command === "fleet-targets") {
+    if (args.length !== 1) throw new Error("Usage: fleet-targets <k8s-fleet URL>");
+    const { targets } = await targetFor(FLEET_TYPE, fleetId(args[0]));
+    for (const [index, target] of targets.entries()) console.log(`#${index + 1} ${targetName(target)}`);
+    return;
+  }
   const usage = "register --kubeconfig <absolute JSON path> --context <context> --namespace <namespace> --deployment <name> --container <name> --image <reference> [--min-generation <number>]";
   if (command !== "register") throw new Error(`Usage: ${usage}`);
   const options = Object.fromEntries(["kubeconfig", "context", "namespace", "deployment", "container", "image", "min-generation"]

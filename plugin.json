@@ -4,7 +4,7 @@
   "version": "1.0.0",
   "command": ["node", "main.mjs"],
   "concurrency": 2,
-  "budget": { "callsPerHour": 600, "callsPerRead": 12 },
+  "budget": { "callsPerHour": 6000, "callsPerRead": 12 },
   "sources": [
     {
       "type": "k8s-rollout",
@@ -17,6 +17,18 @@
       "activePolling": true,
       "projectionVersion": 2,
       "urgency": { "fields": "passive", "state": "immediate" }
+    },
+    {
+      "type": "k8s-fleet",
+      "hosts": ["k8s-fleet://fleet"],
+      "urlPatterns": ["^k8s-fleet://fleet/[0-9a-f]{64}$"],
+      "units": [{ "name": "fleet", "category": "state", "model": "delta" }],
+      "categories": ["state"],
+      "defaults": { "cadenceS": 30, "minCadenceS": 10, "until": ["verified", "fleet-expired"] },
+      "readDeadlineS": 20,
+      "activePolling": true,
+      "projectionVersion": 1,
+      "urgency": { "state": "immediate" }
     }
   ]
 }
