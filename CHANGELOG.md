@@ -1,5 +1,14 @@
 # Release notes
 
+## 1.4.0
+
+**Minimum compatible Session Source Watcher: 0.6.15.** Titles and progress bars need 0.6.18 or later.
+
+- Show where a rollout is: the status names the stage (Not applied yet, Updating pods, Starting pods, Verifying, Verified, Stuck, Paused, Unreachable), how long it has been in that stage, and new pods ready out of desired.
+- Name the most common pod problem while pods are replaced, such as CrashLoopBackOff with its restart count, image pull errors or Pending pods that cannot be scheduled.
+- Fleets show verified, updating, not applied and stuck counts, name up to five targets that need attention with their reason, and estimate the time left.
+- Fleet entries accept `minGeneration`, so a rollout that keeps the same image can be one fleet watch. `register-fleet --name` titles the watch.
+
 ## 1.3.0
 
 **Minimum compatible Session Source Watcher: 0.6.15.** Readable titles need 0.6.18 or later.
