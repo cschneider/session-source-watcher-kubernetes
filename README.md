@@ -1,6 +1,6 @@
 # Kubernetes source plugin for Session Source Watcher
 
-An opt-in [protocol 1 source plugin](https://github.com/cschneider/session-source-watcher/blob/8a19f3f39654aeba6b8e13291598c91bcdf28de5/docs/plugin-api.md) for exact-image rollout verification of individual namespaced `apps/v1` Deployments. Register an explicit target and get a local, opaque `k8s-rollout://target/<id>` URL. The URL is a watcher locator; it never becomes a network destination. Registration does not enroll a watch.
+An opt-in [protocol 1 source plugin](https://github.com/cschneider/session-source-watcher/blob/8a19f3f39654aeba6b8e13291598c91bcdf28de5/docs/plugin-api.md) for exact-image rollout verification of individual namespaced `apps/v1` Deployments and fixed fleets. Register an explicit Deployment or fleet to get a local, opaque watcher URL. The URL is a locator; it never becomes a network destination. Registration does not enroll a watch.
 
 ## Install and register
 
@@ -25,6 +25,32 @@ ssw plugin run kubernetes register \
 
 Omit `--min-generation` if there is no minimum. Use an explicit tag or digest; a digest identifies an immutable artifact. Submit the printed URL through the watcher's normal `watch_add` when you want to observe it. A target record pins the current Deployment UID, API origin, CA and client certificate. Identical registrations reuse the same URL. A changed image, minimum generation, credential pin, or Deployment UID gives a different URL. Register again after intentional certificate rotation or Deployment replacement; existing URLs remain bound to their original identity.
 
+### Register and watch a fleet
+
+Fleet support is available from the checkout (`ssw plugin install .`). The v1.0.0 archive supports individual Deployments.
+
+Save an owner-only JSON file (mode `0600`) with an explicit target list. Each member needs an absolute kubeconfig path and the exact context, namespace, Deployment and regular container. Contexts may refer to different API origins. Supply one exact image for the fleet:
+
+```json
+[
+  { "kubeconfig": "/absolute/path/to/watcher-config.json", "context": "east", "namespace": "web", "deployment": "frontend", "container": "app" },
+  { "kubeconfig": "/absolute/path/to/watcher-config.json", "context": "west", "namespace": "web", "deployment": "frontend", "container": "app" }
+]
+```
+
+```sh
+ssw plugin run kubernetes register-fleet --targets /absolute/path/to/fleet.json \
+  --image registry.example.invalid/web:v2
+```
+
+Register at most 100 distinct targets. Repeat entries for the same context, API origin, namespace, Deployment and container collapse into one; conflicting credentials for a duplicate are rejected. Registration pins every target with one Deployment GET each, in series. If any target cannot be pinned, registration fails without publishing a fleet URL. Identical selections, pins, image and timeout give the same URL regardless of list order. The plugin never reads Git, discovers extra targets, or changes the registered list.
+
+Enroll the returned `k8s-fleet://fleet/<id>` URL with `watch_add`. This creates **one** watch. The panel reports, for example, `10/79 verified · 4 rolling out · 65 waiting · 0 blocked/stale`. Counts always sum to the fixed list size. Progress is quiet in chat; new blockers and targets stalled for 20 minutes are reported through the `state` category. Evidence age is tracked per target; observations older than 30 minutes no longer count as verified. An unreadable target stays in the denominator.
+
+The fleet uses the same verification predicate as a single Deployment. Once every target has a recent candidate, the plugin rechecks the entire fleet in bounded batches, oldest evidence first. A failed, contradictory or stale observation prevents completion. The final watcher read refreshes the oldest confirmation again and reports success only if every target passed the fleet sweep and its confirmation is still within **30 minutes**. This verifies a window of observations across the fleet; Kubernetes does not provide an atomic snapshot across clusters.
+
+The fleet reports a timeout separately from success and lists the numbers of targets still unverified. The default is 48 hours after enrollment; set `--timeout-s` at registration to change it (60 seconds to six days). Use `ssw plugin run kubernetes fleet-targets <k8s-fleet URL>` to resolve those numbers to the fixed list. Keep the watcher's own `policy.expiresAt`, if set, later than the fleet timeout so the plugin can deliver its expiry summary. If the watcher expires the subscription first, the panel retains the last reported counts. The default stop conditions are `verified` and `fleet-expired`.
+
 ## Verification and delivery
 
 - The Deployment must be unpaused and observed at its current generation (and at or above the optional minimum). Desired replicas must be positive, and updated, total and available replicas must each equal desired. The controller must not report `ProgressDeadlineExceeded` for the current generation.
@@ -36,7 +62,8 @@ Omit `--min-generation` if there is no minimum. Use an explicit tag or digest; a
 
 - The plugin uses the explicitly named context and namespace. It has no fallback to `KUBECONFIG`, `current-context`, or a context's default namespace. It supports direct TLS with client certificates; it does not run credential commands, use bearer tokens or proxies, or allow TLS verification overrides. It pins the selected certificate rather than asking the server for identity via a POST.
 - The client exposes only namespaced GET of the selected Deployment and selector-bounded LIST of ReplicaSets and Pods. Registration only uses the Deployment GET. Kubernetes RBAC grants LIST over the namespace, even though the plugin narrows each request with a label selector. No cluster-wide list or workload mutation is needed.
-- Requests use the configured origin, verify TLS with the configured CA and hostname, and never follow redirects. Clients cap calls at 12 per read (or the watcher's lower allowance), responses at 1 MiB, list scans at 5 pages of 100 items per kind and network work at 20 seconds. A scan that hits its page or call limit returns incomplete coverage. The manifest allows two concurrent requests and budgets 600 calls per API origin per hour.
+- Requests use the configured origin, verify TLS with the configured CA and hostname, and never follow redirects. Clients cap calls at 12 per read (or the watcher's lower allowance), responses at 1 MiB, list scans at 5 pages of 100 items per kind and network work at 20 seconds. A scan that hits its page or call limit returns incomplete coverage. A fleet read attempts at most three targets, with up to five seconds per target, and processes ordinary reads from least recently attempted to most recently attempted. Fleet reads are spaced at least ten seconds apart except for the watcher's immediate final confirmation.
+- The plugin shares a rolling 600-call budget per API origin per hour across all active fleet and individual watches, regardless of kubeconfig, credential or namespace. Samples of the same origin queue in arrival order, and throttling pauses only the affected origin. Charged calls and `Retry-After` survive plugin restarts. A large fleet concentrated on one origin can take longer or expire if available quota cannot keep all evidence fresh.
 - Failures describe the category (credential, RBAC, missing Deployment or API, throttling, transport, or invalid response). Raw Kubernetes objects, server error bodies and credentials are not emitted. Local target records contain only the selection, resource UID and pins; certificates and private keys stay in the selected kubeconfig.
 
 ## Test against fixtures
@@ -50,7 +77,7 @@ npm run test:conformance             # runs ssw plugin check with an isolated st
 SSW_CLI=/path/to/watcher/dist/cli/main.js npm run test:conformance
 ```
 
-CI runs the fixture tests, protocol conformance and an adapter smoke test on the unpacked distribution with a pinned build of watcher `main`. The smoke test uses the real daemon and the packaged OpenChamber and Copilot watcher adapters with synthetic session hosts; it does not start either desktop application. After building the watcher CLI and its adapters (`npm run build`, `npm run package:opencode`, `npm run package:copilot` in the watcher checkout), run it with:
+CI runs the fixture tests, protocol conformance and an adapter smoke test on the unpacked distribution with a pinned build of watcher `main`. The fleet tests cover 79 distinct targets across multiple namespaces and two origins, duplicates, concurrent fleets, cooldown and quota, stale evidence, restart, and a Deployment reverting during the final pass. The smoke test uses the real daemon and the packaged OpenChamber and Copilot watcher adapters with synthetic session hosts and disposable watcher state. After building the watcher CLI and its adapters (`npm run build`, `npm run package:opencode`, `npm run package:copilot` in the watcher checkout), run it with:
 
 ```sh
 SSW_CLI=/path/to/watcher/dist/cli/main.js \
