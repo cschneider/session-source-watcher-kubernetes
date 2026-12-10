@@ -6,7 +6,7 @@ An opt-in [protocol 1 source plugin](https://github.com/cschneider/session-sourc
 
 Requires Session Source Watcher **0.6.15 or later** and Node.js 22.13 or later on macOS or Linux. The plugin has no runtime dependencies. Download `session-source-watcher-kubernetes-1.1.0.tgz` from the [v1.1.0 release](https://github.com/cschneider/session-source-watcher-kubernetes/releases/tag/v1.1.0), extract it, and run `ssw plugin install ./package` from the directory containing the extracted `package` directory. From a checkout, use `ssw plugin install .`; to build the standalone artifact, run `npm pack`.
 
-Use a private JSON kubeconfig with an explicit HTTPS server, embedded CA, and embedded client certificate and key. Use a Kubernetes API endpoint configured to authenticate that client certificate and grant the certificate principal read-only permissions. An existing kubeconfig with this authentication method can be exported to JSON without contacting the cluster:
+Use a private JSON kubeconfig with an explicit HTTPS server and embedded CA. The selected user must have either an embedded client certificate and key or, when installing from a checkout with exec support, a Kubernetes exec credential helper. Give the authenticated principal only the read permissions described below. Export the selected context to JSON without contacting the cluster:
 
 ```sh
 umask 077
@@ -23,7 +23,22 @@ ssw plugin run kubernetes register \
   --image registry.example.invalid/web:v2 --min-generation 12
 ```
 
-Omit `--min-generation` if there is no minimum. Use an explicit tag or digest; a digest identifies an immutable artifact. Submit the printed URL through the watcher's normal `watch_add` when you want to observe it. A target record pins the current Deployment UID, API origin, CA and client certificate. Identical registrations reuse the same URL. A changed image, minimum generation, credential pin, or Deployment UID gives a different URL. Register again after intentional certificate rotation or Deployment replacement; existing URLs remain bound to their original identity.
+Omit `--min-generation` if there is no minimum. Use an explicit tag or digest; a digest identifies an immutable artifact. Submit the printed URL through the watcher's normal `watch_add` when you want to observe it. A target record pins the current Deployment UID, API origin, CA and authentication profile. Identical registrations reuse the same URL. A changed image, minimum generation, credential pin, or Deployment UID gives a different URL. Register again after intentional changes to the authentication profile or Deployment replacement; existing URLs stay bound to the registered profile.
+
+### Use an exec credential helper
+
+Inspect the selected context's `user.exec` stanza before registering. Registration runs this trusted local program to check the Deployment, then records the canonical absolute executable path, original command, arguments, configured environment overrides, and exec options in the owner-only target or fleet record. An absolute command works directly; relative paths with a directory are resolved against the JSON kubeconfig's directory, and bare command names are looked up on the registration process's `PATH`. Use an absolute command if you move a kubeconfig with a relative command. Keep credentials out of helper arguments and environment overrides because the local record stores them verbatim.
+
+Use `client.authentication.k8s.io/v1` or `v1beta1` and a helper that can return credentials without interaction. Set `interactiveMode: Never` when configuring a new helper. `IfAvailable` also works with interaction disabled, while `Always` prevents registration. The plugin gives the helper no terminal or stdin, sets `KUBERNETES_EXEC_INFO` with `interactive: false`, and enforces a five-second timeout and a 64 KiB combined output limit. The plugin keeps returned bearer tokens or PEM client certificates and keys in memory until expiry, HTTP 401, or process exit; if the helper omits an expiry, it uses the certificate's lifetime when available. It discards the rejected credential on HTTP 401 and retries once if the poll has enough call budget.
+
+If the helper cannot sign in silently, the watch reports **Login expired — run kubectl once to sign in again**. In your own terminal, use the same credentials and context, for example:
+
+```sh
+kubectl --kubeconfig /absolute/path/to/watcher-config.json --context example-context \
+  --namespace example get deployment web
+```
+
+The next successful poll clears the blocker automatically, provided the helper can use the refreshed login. The watcher cannot complete device or browser login on the user's behalf. If the registered exec stanza, API endpoint or trust changes, restore the selected configuration or register a new target and watch its new URL. Polling uses the pinned executable even if the command would now resolve to a different path on `PATH`.
 
 ### Register and watch a fleet
 
@@ -43,7 +58,7 @@ ssw plugin run kubernetes register-fleet --targets /absolute/path/to/fleet.json 
   --image registry.example.invalid/web:v2
 ```
 
-Register at most 100 distinct targets. Repeat entries for the same context, API origin, namespace, Deployment and container collapse into one; conflicting credentials for a duplicate are rejected. Registration pins every target with one Deployment GET each, in series. If any target cannot be pinned, registration fails without publishing a fleet URL. Identical selections, pins, image and timeout give the same URL regardless of list order. The plugin never reads Git, discovers extra targets, or changes the registered list.
+Register at most 100 distinct targets. Repeat entries for the same context, API origin, namespace, Deployment and container collapse into one; conflicting credentials for a duplicate are rejected. Registration pins targets with Deployment GETs in series. If any target cannot be pinned, registration fails without publishing a fleet URL. Identical selections, pins, image and timeout give the same URL regardless of list order. The plugin never reads Git, discovers extra targets, or changes the registered list.
 
 Enroll the returned `k8s-fleet://fleet/<id>` URL with `watch_add`. This creates **one** watch. The panel reports, for example, `10/79 verified · 4 rolling out · 65 waiting · 0 blocked/stale`. Counts always sum to the fixed list size. Progress is quiet in chat; new blockers and targets stalled for 20 minutes are reported through the `state` category. Evidence age is tracked per target; observations older than 30 minutes no longer count as verified. An unreadable target stays in the denominator.
 
@@ -87,15 +102,15 @@ The single watch reports **Template applied** when the Deployment meets the cond
 
 ## Authentication, access and bounds
 
-- The plugin uses the explicitly named context and namespace. It has no fallback to `KUBECONFIG`, `current-context`, or a context's default namespace. It supports direct TLS with client certificates; it does not run credential commands, use bearer tokens or proxies, or allow TLS verification overrides. It pins the selected certificate rather than asking the server for identity via a POST.
+- The plugin uses the explicitly named context and namespace. It has no fallback to `KUBECONFIG`, `current-context`, or a context's default namespace. It uses direct HTTPS with either an embedded client certificate or credentials from the registered exec helper. It rejects static bearer tokens, proxies and TLS verification overrides. It does not ask the server for identity via a POST.
 - The client exposes only namespaced GET of the selected Deployment and selector-bounded LIST of ReplicaSets and Pods. Registration only uses the Deployment GET. Kubernetes RBAC grants LIST over the namespace, even though the plugin narrows each request with a label selector. No cluster-wide list or workload mutation is needed.
 - Requests use the configured origin, verify TLS with the configured CA and hostname, and never follow redirects. Clients cap calls at 12 per read (or the watcher's lower allowance), responses at 1 MiB, list scans at 5 pages of 100 items per kind and network work at 20 seconds. A scan that hits its page or call limit returns incomplete coverage. A fleet read attempts at most three targets, with up to five seconds per target, and processes ordinary reads from least recently attempted to most recently attempted. Fleet reads are spaced at least ten seconds apart except for the watcher's immediate final confirmation.
 - The plugin shares a rolling 600-call budget per API origin per hour across all active fleet and individual watches, regardless of kubeconfig, credential or namespace. Samples of the same origin queue in arrival order, and throttling pauses only the affected origin. Charged calls and `Retry-After` survive plugin restarts. A large fleet concentrated on one origin can take longer or expire if available quota cannot keep all evidence fresh.
-- Failures describe the category (credential, RBAC, missing Deployment or API, throttling, transport, or invalid response). Raw Kubernetes objects, server error bodies and credentials are not emitted. Local target records contain only the selection, resource UID and pins; certificates and private keys stay in the selected kubeconfig.
+- Failures describe the category (credential, RBAC, missing Deployment or API, throttling, transport, or invalid response). The plugin does not emit raw Kubernetes objects, server error bodies, helper output or credentials. Embedded certificates and private keys stay in the selected kubeconfig; credentials returned by a helper are never written to watcher state or logs. Helpers may maintain their own sign-in caches.
 
 ## Test against fixtures
 
-Requires OpenSSL for disposable test certificates. The fake Kubernetes API binds to loopback, uses HTTPS with mutual TLS, and records the requests. The conformance command installs, registers, and checks the plugin inside a temporary watcher state directory; it doesn't need a cluster or existing watcher state.
+Requires OpenSSL for disposable test certificates. The fake Kubernetes API binds to loopback, uses HTTPS with mutual TLS or synthetic bearer tokens, and records requests. The conformance command installs, registers, and checks the plugin inside a temporary watcher state directory; it doesn't need a cluster or existing watcher state.
 
 ```sh
 npm test

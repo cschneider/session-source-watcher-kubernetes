@@ -9,6 +9,7 @@ import { setTimeout } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { converged, deploymentPath, fakeApi, podsPath, replicaSetsPath } from "./fake-api.mjs";
+import { configureExec, helperMarker, persistedText, tokenPrefix } from "./exec-fixture.mjs";
 import { fleetMembers } from "./fleet-fixture.mjs";
 
 const args = ["SSW_CLI", "SSW_PLUGIN_DIR"].map((name) => {
@@ -18,7 +19,7 @@ const args = ["SSW_CLI", "SSW_PLUGIN_DIR"].map((name) => {
 const [cli, plugin] = args;
 const dist = resolve(cli, "../..");
 const fromWatcher = (path) => import(pathToFileURL(join(dist, path)));
-const fixture = await fakeApi();
+const fixture = await fakeApi({ allowToken: true });
 // Set before importing any adapter. These tests never use the default paths or spawn a fallback daemon.
 process.env.SSW_STATE_DIR = join(fixture.dir, "w");
 process.env.SSW_DAEMON_COMMAND = JSON.stringify([process.execPath, "-e", "process.exit(1)"]);
@@ -317,6 +318,31 @@ try {
   assert.equal(expiryMessages.length, 1, adapters[0].messages().join("\n"));
   assert.match(expiryMessages[0], /Still unverified \(fleet target numbers\): 1\./);
   console.log("Fleet smoke passed: fixed denominator, quiet progress, restart and rejected final sample, one success each, and a distinct expiry summary.");
+
+  const helper = await configureExec(fixture, { nullEnv: true });
+  fixture.respond = ({ authorization }) => authorization?.startsWith(`Bearer ${tokenPrefix}`) ? { body: current } : { status: 401 };
+  const execUrl = (await ssw("plugin", "run", "kubernetes", "register", "--kubeconfig", kubeconfig, "--context", context,
+    "--namespace", namespace, "--deployment", name, "--container", container, "--image", "example.invalid/web:v3")).split("\n")[0];
+  await helper.set("nonzero");
+  await Promise.all(adapters.map((adapter) => adapter.tool("add", { source: execUrl, reason: "Synthetic exec target" })));
+  clock.advance(300_000);
+  await collect();
+  for (const adapter of adapters) assert.match(await adapter.tool("list", {}), /Login expired — run kubectl once to sign in again/);
+  assert.equal((await states()).filter((state) => state === "active").length, 2);
+
+  await helper.set("token");
+  clock.advance(900_000);
+  await collect();
+  clock.advance(300_000);
+  await collect();
+  for (const adapter of adapters) {
+    const list = await adapter.tool("list", {});
+    assert.match(list, /Waiting for exact image.*example\/web/);
+    assert.doesNotMatch(list, /Login expired/);
+    assert.doesNotMatch(adapter.messages().join("\n"), new RegExp(`${tokenPrefix}|${helperMarker}`));
+  }
+  assert.doesNotMatch(await persistedText(process.env.SSW_STATE_DIR), new RegExp(`${tokenPrefix}|${helperMarker}`));
+  console.log("Exec smoke passed: both adapters show the login blocker, keep the watches active, and recover without leaking helper output.");
 } finally {
   await Promise.allSettled(adapters.map((adapter) => adapter.close()));
   await daemon?.stop();

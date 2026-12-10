@@ -45,7 +45,7 @@ function openssl(cwd, ...args) {
   execFileSync("openssl", args, { cwd, stdio: "pipe" });
 }
 
-export async function fakeApi() {
+export async function fakeApi({ allowToken = false } = {}) {
   const dir = await mkdtemp(join(tmpdir(), "ssw-kubernetes-"));
   let server;
   const close = async () => {
@@ -76,9 +76,10 @@ export async function fakeApi() {
         return { status: 404, body: { kind: "Status", reason: "NotFound" } };
       },
     };
-    server = createServer({ key: await read("server.key"), cert: await read("server.pem"), ca, requestCert: true, rejectUnauthorized: true }, (request, response) => {
+    server = createServer({ key: await read("server.key"), cert: await read("server.pem"), ca, requestCert: true, rejectUnauthorized: !allowToken }, (request, response) => {
       const { pathname: path, searchParams: query } = new URL(request.url, "https://example.invalid");
-      const call = { method: request.method, path, query, identity: request.socket.getPeerCertificate().subject.CN };
+      const call = { method: request.method, path, query, identity: request.socket.getPeerCertificate()?.subject?.CN,
+        ...(allowToken && { authorization: request.headers.authorization }) };
       calls.push(call);
       const reply = fixture.respond(call);
       if (!reply) return; // Hold the response open for deadline and cancellation cases.

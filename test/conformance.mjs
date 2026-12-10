@@ -8,9 +8,10 @@ import { fileURLToPath } from "node:url";
 import { idFromUrl } from "../lib/targets.mjs";
 import { fleetId } from "../lib/fleet-registration.mjs";
 import { fakeApi } from "./fake-api.mjs";
+import { configureExec, tokenPrefix } from "./exec-fixture.mjs";
 
 const root = process.env.SSW_PLUGIN_DIR ? resolve(process.env.SSW_PLUGIN_DIR) : dirname(dirname(fileURLToPath(import.meta.url)));
-const fixture = await fakeApi();
+const fixture = await fakeApi({ allowToken: true });
 try {
   const env = { ...process.env, SSW_STATE_DIR: join(fixture.dir, "watcher") };
   const cli = process.env.SSW_CLI;
@@ -47,6 +48,19 @@ try {
   process.stdout.write(output);
   assert.doesNotMatch(output, /\bSKIP\b/i, "fixture conformance must exercise reads, not skip them");
   assert.ok(fixture.calls.length >= 5, "conformance exercised the fake API, not only protocol schemas");
+
+  await configureExec(fixture);
+  const respond = fixture.respond;
+  fixture.respond = (call) => call.authorization?.startsWith(`Bearer ${tokenPrefix}`) ? respond(call) : { status: 401 };
+  const execUrl = (await ssw("plugin", "run", "kubernetes", "register", "--kubeconfig", kubeconfig,
+    "--context", context, "--namespace", namespace, "--deployment", deployment, "--container", container, "--image", image)).trim();
+  const execFleet = (await ssw("plugin", "run", "kubernetes", "register-fleet", "--targets", targets,
+    "--template-conditions", conditions)).trim();
+  assert.ok(idFromUrl(execUrl) && fleetId(execFleet));
+  const execOutput = await ssw("plugin", "check", root, "--url", execUrl, "--url", execFleet,
+    "--state-dir", join(env.SSW_STATE_DIR, "plugin-state", "kubernetes"));
+  assert.doesNotMatch(execOutput, new RegExp(`\\bSKIP\\b|${tokenPrefix}`, "i"));
+  process.stdout.write(execOutput);
 } finally {
   await fixture.close();
 }

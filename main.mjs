@@ -80,6 +80,17 @@ async function read(params, signal) {
   } catch (error) {
     if (signal.aborted) throw new RpcError(-32800, "Request cancelled.");
     if (!(error instanceof KubernetesError)) throw error;
+    if (error.kind === "exec-blocked") {
+      // Report a complete observation of the blocker, with no rollout evidence
+      // or terminal result. The host only displays status after a complete
+      // baseline, and would latch a protocol auth error until plugin sign-in.
+      return {
+        units: { deployment: { outcome: "full", items: [] } },
+        status: rolloutStatus(target, "blocked-stale", error.message),
+        cache: interruptedSample(cache),
+        calls: client?.calls ?? 0,
+      };
+    }
     return {
       units: { deployment: { outcome: "failed", error: error.message } },
       error: { kind: error.kind, message: error.message, ...(error.retryAfterS && { retryAfterS: error.retryAfterS }) },
@@ -113,7 +124,9 @@ const handlers = new Map(Object.entries({
       const key = fleetKey(locator.id);
       return { account: key, budgetKey: key };
     }
-    try { await pinnedProfile(target); } catch (error) { throw new RpcError(-32010, error.message); }
+    if (!target.exec) {
+      try { await pinnedProfile(target); } catch (error) { throw new RpcError(-32010, error.message); }
+    }
     return { account: target.account, budgetKey: target.budgetKey };
   },
   read,
