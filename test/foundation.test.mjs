@@ -11,7 +11,7 @@ import { promisify } from "node:util";
 import { createClient, MAX_PAGES } from "../lib/client.mjs";
 import { loadProfile } from "../lib/profile.mjs";
 import { idFromUrl, keyFor, register, TYPE } from "../lib/targets.mjs";
-import { deployment, deploymentPath, fakeApi, podsPath, replicaSetsPath } from "./fake-api.mjs";
+import { converged, deployment, deploymentPath, fakeApi, podsPath, replicaSetsPath } from "./fake-api.mjs";
 
 const main = fileURLToPath(new URL("../main.mjs", import.meta.url));
 const exec = promisify(execFile);
@@ -37,6 +37,10 @@ function rpc(t, fixture) {
   const send = (method, params, id) => child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method, params, id })}\n`);
   return {
     notify: send,
+    async close() {
+      child.stdin.end();
+      await closed;
+    },
     request(method, params, id = String(++nextId)) {
       return new Promise((resolve) => {
         pending.set(id, resolve);
@@ -71,6 +75,10 @@ test("target registration and RPC reads", { timeout: 15_000 }, async (t) => {
     assert.equal((await stat(record)).mode & 0o777, 0o600);
     assert.doesNotMatch(await readFile(record, "utf8"), /client-key|client-certificate|certificate-authority/);
     const plugin = rpc(t, fixture);
+    assert.match((await plugin.request("initialize", { daemonVersion: "0.6.14" })).error.message, /requires.*0\.6\.15/);
+    for (const daemonVersion of ["dev", "0.6.15", "0.7.0", "1.0.0"]) {
+      assert.equal((await plugin.request("initialize", { daemonVersion })).result.version, "1.0.0");
+    }
     const locator = { id };
     const before = fixture.calls.length;
     assert.deepEqual((await plugin.request("canonicalize", { type: TYPE, url })).result, { key: keyFor(id), locator, url });
@@ -82,7 +90,7 @@ test("target registration and RPC reads", { timeout: 15_000 }, async (t) => {
     const params = { type: TYPE, locator, key: keyFor(id), account, dueUnits: ["deployment"], deadline: Date.now() + 10_000 };
     const first = (await plugin.request("read", params)).result;
     assert.equal(first.units.deployment.outcome, "full");
-    assert.deepEqual(first.units.deployment.items[0].projection, { generation: 1 });
+    assert.equal(first.status.state, "waiting-for-image");
     assert.equal(first.calls, 1);
     assert.ok(!("terminal" in first));
     const noBudget = (await plugin.request("read", { ...params, callAllowance: 0 })).result;
@@ -100,8 +108,8 @@ test("target registration and RPC reads", { timeout: 15_000 }, async (t) => {
 
     fixture.respond = () => ({ body: { ...deployment, metadata: { ...deployment.metadata, uid: "replacement" } } });
     const replaced = (await plugin.request("read", params)).result;
-    assert.equal(replaced.error.kind, "not-found");
-    assert.match(replaced.error.message, /replaced/);
+    assert.equal(replaced.status.state, "superseded");
+    assert.match(replaced.status.summary, /replaced/);
     assert.notEqual(await register(state, target), url);
 
     let requestArrived;
@@ -114,6 +122,148 @@ test("target registration and RPC reads", { timeout: 15_000 }, async (t) => {
   } finally {
     await fixture.close();
   }
+});
+
+test("exact image evidence is consecutive, sweep-fenced and independent of the plugin process", { timeout: 30_000 }, async (t) => {
+  const fixture = await fakeApi();
+  t.after(fixture.close);
+  const id = idFromUrl(await register(fixture.state, { ...fixture.target, minGeneration: 2 }));
+  let api = rpc(t, fixture);
+  const locator = { id };
+  const { result: { account } } = await api.request("resolveAccount", { type: TYPE, locator });
+  async function sample(options) {
+    const reply = await api.request("read", { type: TYPE, locator, key: keyFor(id), account, dueUnits: ["deployment"],
+      deadline: Date.now() + 5000, ...options });
+    assert.ok(reply.result, JSON.stringify(reply.error));
+    return reply.result;
+  }
+  function serve({ current, sets, pods }, { reread = current, partial, apiError } = {}) {
+    let deploymentReads = 0;
+    fixture.respond = ({ path, query }) => {
+      if (path === deploymentPath) return { body: (++deploymentReads % 2 ? current : reread) };
+      if (apiError && path === podsPath) return { status: 503 };
+      const continuation = path === partial ? String(Number(query.get("continue")) + 1) : "";
+      return { body: path === replicaSetsPath ? fixture.list("ReplicaSetList", sets, continuation) : fixture.list("PodList", pods, continuation) };
+    };
+  }
+
+  const healthy = converged(fixture);
+  serve(healthy);
+  const first = await sample();
+  assert.equal(first.status.state, "verifying");
+  assert.equal(first.calls, 4);
+  assert.equal(first.terminal, undefined);
+  assert.equal((await sample({ cache: first.cache, final: true })).terminal, undefined, "a sweep cannot act as the second normal sample");
+  const second = await sample({ cache: first.cache });
+  assert.equal(second.terminal, "verified");
+  assert.equal(second.terminalEvent, undefined);
+  assert.equal(second.status.state, "verifying");
+  await api.close();
+  api = rpc(t, fixture);
+  const confirmed = await sample({ cache: second.cache, final: true });
+  assert.equal(confirmed.terminal, "verified");
+  assert.equal(confirmed.status.label, "Rollout verified (already matching)");
+  assert.equal(confirmed.terminalEvent.category, "state");
+  assert.match(confirmed.terminalEvent.summary.detail, /example\/web.*example\.invalid\/web:v2/);
+  assert.equal((await sample({ cache: confirmed.cache })).terminal, undefined, "a rerun needs fresh samples even with a shared cache");
+
+  const mismatches = [
+    ["generation below minimum", ({ current }) => { current.metadata.generation = 1; }, "waiting-for-image"],
+    ["the exact image is absent", ({ current }) => { current.spec.template.spec.containers[0].image += "-next"; }, "waiting-for-image"],
+    ["the named container is absent", ({ current }) => { current.spec.template.spec.containers[0].name = "other"; }, "waiting-for-image"],
+    ["image changed in a newer generation", ({ current }) => {
+      current.metadata.generation++;
+      current.spec.template.spec.containers[0].image += "-next";
+    }, "superseded"],
+    ["UID replacement", ({ current }) => { current.metadata.uid = "replacement"; }, "superseded"],
+    ["Deployment deleting", ({ current }) => { current.metadata.deletionTimestamp = "2026-01-01T00:00:00Z"; }, "superseded"],
+    ["paused", ({ current }) => { current.spec.paused = true; }, "paused"],
+    ["zero replicas", ({ current }) => { current.spec.replicas = 0; }, "blocked-stale"],
+    ["progress deadline", ({ current }) => {
+      current.status.conditions = [{ type: "Progressing", status: "False", reason: "ProgressDeadlineExceeded" }];
+    }, "blocked-stale"],
+    ...["observedGeneration", "updatedReplicas", "replicas", "availableReplicas"].map((field) =>
+      [`lagging ${field}`, ({ current }) => { current.status[field] = 1; }, "progressing"]),
+    ["extra replica", ({ current }) => { current.status.replicas = 3; }, "progressing"],
+    ["ReplicaSet has a different template with the same image", ({ sets }) => { sets[0].spec.template.spec.serviceAccountName = "other"; }, "progressing"],
+    ["ReplicaSet has another Deployment UID", ({ sets }) => { sets[0].metadata.ownerReferences[0].uid = "different-deploy"; }, "progressing"],
+    ["ReplicaSet is not controller-owned", ({ sets }) => { sets[0].metadata.ownerReferences[0].controller = false; }, "progressing"],
+    ["two matching ReplicaSets", ({ sets }) => {
+      const another = structuredClone(sets[0]);
+      another.metadata.uid = "another";
+      sets.push(another);
+    }, "blocked-stale"],
+    ["Pod owned by old ReplicaSet with same image", ({ pods }) => { pods[0].metadata.ownerReferences[0].uid = "old-rs"; }, "progressing"],
+    ["unrelated ready Pod with same image", ({ pods }) => { pods[0].metadata.ownerReferences = []; }, "progressing"],
+    ["non-controller Pod owner", ({ pods }) => { pods[0].metadata.ownerReferences[0].controller = false; }, "progressing"],
+    ["Pod in another namespace", ({ pods }) => { pods[0].metadata.namespace = "other"; }, "progressing"],
+    ["Pod Pending", ({ pods }) => { pods[0].status.phase = "Pending"; }, "progressing"],
+    ["Pod not Ready", ({ pods }) => { pods[0].status.conditions[0].status = "False"; }, "progressing"],
+    ["Pod deleting", ({ pods }) => { pods[0].metadata.deletionTimestamp = "2026-01-01T00:00:00Z"; }, "progressing"],
+    ["Pod spec image differs", ({ pods }) => { pods[0].spec.containers[0].image += "-other"; }, "progressing"],
+    ["running container image differs", ({ pods }) => { pods[0].status.containerStatuses[0].image += "-other"; }, "progressing"],
+    ["exact image belongs to a different container", ({ pods }) => { pods[0].status.containerStatuses[0].name = "other"; }, "progressing"],
+    ["container not running", ({ pods }) => { pods[0].status.containerStatuses[0].state = { waiting: {} }; }, "progressing"],
+    ["container not ready", ({ pods }) => { pods[0].status.containerStatuses[0].ready = false; }, "progressing"],
+    ["duplicate Pod UID", ({ pods }) => { pods[1].metadata.uid = pods[0].metadata.uid; }, "progressing"],
+  ];
+  for (const [name, modify, state] of mismatches) await t.test(name, async () => {
+    const model = converged(fixture);
+    modify(model);
+    serve(model);
+    const result = await sample({ cache: second.cache, final: true });
+    assert.equal(result.status.state, state);
+    assert.equal(result.cache.sample, undefined);
+    assert.equal(result.terminal, undefined);
+    assert.equal(result.terminalEvent, undefined);
+  });
+
+  for (const [name, modify, state] of [
+    ["generation changed after child reads", (current) => { current.metadata.generation++; }, "blocked-stale"],
+    ["template changed without generation", (current) => { current.spec.template.spec.terminationGracePeriodSeconds = 10; }, "blocked-stale"],
+    ["UID replacement during reads", (current) => { current.metadata.uid = "replacement"; }, "superseded"],
+    ["status regressed after child reads", (current) => { current.status.availableReplicas = 1; }, "progressing"],
+    ["pause after child reads", (current) => { current.spec.paused = true; }, "paused"],
+  ]) await t.test(name, async () => {
+    const reread = structuredClone(healthy.current);
+    modify(reread);
+    serve(healthy, { reread });
+    const result = await sample({ cache: second.cache, final: true });
+    assert.equal(result.calls, 4);
+    assert.equal(result.status.state, state);
+    assert.equal(result.terminal, undefined);
+  });
+
+  for (const path of [replicaSetsPath, podsPath]) {
+    serve(healthy, { partial: path });
+    const result = await sample({ cache: second.cache, final: true });
+    assert.equal(result.units.deployment.outcome, "partial");
+    assert.equal(result.terminal, undefined);
+    assert.equal(result.cache.sample, undefined);
+  }
+  serve(healthy, { apiError: true });
+  const failed = await sample({ cache: second.cache, final: true });
+  assert.equal(failed.units.deployment.outcome, "failed");
+  assert.equal(failed.cache.sample, undefined);
+  assert.equal(failed.terminal, undefined);
+  serve(healthy);
+  for (const callAllowance of [0, 1, 2, 3]) {
+    const result = await sample({ cache: second.cache, final: true, callAllowance });
+    assert.equal(result.units.deployment.outcome, "partial");
+    assert.equal(result.calls, callAllowance);
+    assert.equal(result.terminal, undefined);
+  }
+  const newer = converged(fixture);
+  newer.current.metadata.generation = newer.current.status.observedGeneration = 3;
+  serve(newer);
+  const race = await sample({ cache: second.cache, final: true });
+  assert.equal(race.terminal, undefined, "a different complete generation does not confirm the nominated rollout");
+  assert.equal(race.status.state, "verifying");
+  const newSample = await sample({ cache: race.cache });
+  assert.equal(newSample.terminal, undefined);
+  const nominated = await sample({ cache: newSample.cache });
+  assert.equal(nominated.terminal, "verified");
+  assert.equal((await sample({ cache: nominated.cache, final: true })).status.label, "Rollout verified");
 });
 
 test("client allows only scoped GETs, bounds pagination and classifies failures", { timeout: 15_000 }, async () => {
