@@ -45,7 +45,7 @@ test("79 fixed targets, duplicate inputs, concurrent fleets, cooldown and revers
       callAllowance: allowance }, budget, signal, watch.url);
     watch.cache = result.cache;
     assert.ok(result.calls <= allowance);
-    const counts = result.status.summary.match(/^(\d+)\/(\d+) verified · (\d+) rolling out · (\d+) waiting · (\d+) blocked\/stale$/).slice(1).map(Number);
+    const counts = result.status.summary.match(/^(\d+)\/(\d+) verified · (\d+) updating · (\d+) not applied yet · (\d+) stuck$/).slice(1).map(Number);
     assert.equal(counts[1], watch.fleet.targets.length);
     assert.equal(counts[0] + counts[2] + counts[3] + counts[4], counts[1]);
     return result;
@@ -171,18 +171,18 @@ test("stale and unreadable targets remain in the denominator; expiry lists the u
   await read();
   now = Math.max(JSON.parse(watch.cache.t0).changedAt, JSON.parse(watch.cache.t1).changedAt) + 20 * 60_000;
   const stalled = await read();
-  assert.match(stalled.status.summary, /0\/2 verified · 1 rolling out · 1 waiting · 0 blocked\/stale/);
+  assert.match(stalled.status.summary, /0\/2 verified · 1 updating · 1 not applied yet · 0 stuck/);
   assert.equal(stalled.units.fleet.items.filter(({ summary }) => summary.what === "Fleet target stalled").length, 1);
   now += 10_000;
   failing.error = { status: 403, body: {} };
   const blocked = await read();
-  assert.match(blocked.status.summary, /1\/2 verified · 0 rolling out · 0 waiting · 1 blocked\/stale/);
+  assert.match(blocked.status.summary, /1\/2 verified · 0 updating · 0 not applied yet · 1 stuck/);
   assert.match(blocked.units.fleet.items[0].summary.quote, /RBAC denied/);
   now += 10_000;
   assert.equal((await read()).units.fleet.items.length, 0, "a persistent blocker is not repeated");
   now += FRESHNESS_MS + 1000;
   const stale = await read(false, 0);
-  assert.match(stale.status.summary, /0\/2 verified · 0 rolling out · 0 waiting · 2 blocked\/stale/);
+  assert.match(stale.status.summary, /0\/2 verified · 0 updating · 0 not applied yet · 2 stuck/);
   assert.equal(stale.terminal, undefined);
   now = startedAt + 3_600_000;
   const nominated = await read();
@@ -221,8 +221,8 @@ test("one template fleet tracks independently converging namespaces on the same 
   };
   for (let round = 0; round < 4; round++) assert.equal((await read()).terminal, undefined);
   const rollout = await read();
-  assert.equal(rollout.status.label, "Fleet template rollout");
-  assert.match(rollout.status.summary, /1\/3 verified · 1 rolling out · 1 waiting · 0 blocked/);
+  assert.equal(rollout.status.label, "Rolling out");
+  assert.match(rollout.status.summary, /1\/3 verified · 1 updating · 1 not applied yet · 0 stuck/);
   const incomplete = await read(true);
   assert.equal(incomplete.terminalEvent, undefined);
 
@@ -237,4 +237,23 @@ test("one template fleet tracks independently converging namespaces on the same 
   assert.match(final.terminalEvent.summary.detail, /3\/3 verified/);
   assert.match(final.terminalEvent.summary.quote, /Already matching throughout observation: 2\/3/);
   assert.ok(api.calls.every(({ method }) => method === "GET"));
+});
+
+test("fleet targets can require a minimum generation, and a fleet can be named", async (t) => {
+  const api = await fakeApi();
+  t.after(() => api.close());
+  const [member] = fleetMembers(api, 1).values();
+  const file = join(api.dir, "named.json");
+  await writeFile(file, JSON.stringify([{ ...member.target, minGeneration: 99 }]), { mode: 0o600 });
+  const url = await registerFleet(api.state, file, api.target.image, undefined, undefined, "Stage test");
+  const fleet = await loadFleet(api.state, fleetId(url));
+  assert.equal(fleet.name, "Stage test");
+  assert.equal(fleet.targets[0].minGeneration, 99);
+  const now = Date.now();
+  const result = await readFleet(fleet, { cache: {}, startedAt: now, now, deadline: Date.now() + 20_000, callAllowance: 12 },
+    endpointBudget(api.state, { now: () => now }), signal, url);
+  assert.match(result.status.title, /· Stage test$/);
+  assert.equal(result.status.label, "Not applied yet");
+  assert.match(result.status.summary, /0\/1 verified · 0 updating · 1 not applied yet · 0 stuck/);
+  await assert.rejects(registerFleet(api.state, file, api.target.image, undefined, undefined, "x".repeat(61)), /fleet name/);
 });

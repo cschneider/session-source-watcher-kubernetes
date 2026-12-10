@@ -182,11 +182,11 @@ try {
   }
   await collect();
   for (const added of await enrolling) {
-    assert.match(added, /Waiting for exact image.*example\/web/);
+    assert.match(added, /Not applied yet.*example\/web/);
     assert.match(added, /(?:"checkedAt":"|first read )\d{4}-\d{2}-\d{2}T/);
   }
   daemon.app.firstReadWaitMs = 0;
-  for (const adapter of adapters) assert.match(await adapter.tool("list", {}), /Waiting for exact image.*example\/web/);
+  for (const adapter of adapters) assert.match(await adapter.tool("list", {}), /Not applied yet.*example\/web/);
   const healthy = converged(fixture);
   let current = structuredClone(healthy.current);
   current.status.availableReplicas = 1;
@@ -198,30 +198,30 @@ try {
   };
   for (let i = 0; i < 2; i++) { clock.advance(300_000); await collect(); }
   for (const adapter of adapters) {
-    assert.match(await adapter.tool("list", {}), /Rollout progressing.*example\/web/);
+    assert.match(await adapter.tool("list", {}), /(Updating|Starting) pods.*example\/web/);
     assert.deepEqual(adapter.messages(), [], "progress did not reach the host");
   }
   current.spec.paused = true;
   for (let i = 0; i < 2; i++) { clock.advance(300_000); await collect(); }
-  for (const adapter of adapters) assert.match(adapter.messages().at(-1), /Deployment paused/);
+  for (const adapter of adapters) assert.match(adapter.messages().at(-1), /Paused/);
 
   current = healthy.current;
   for (let i = 0; i < 2; i++) { clock.advance(300_000); await collect(); }
   assert.deepEqual(await states(), ["active", "active"], "nomination does not complete either watch");
-  for (const adapter of adapters) assert.equal(adapter.messages().filter((text) => /Rollout verified/.test(text)).length, 0);
+  for (const adapter of adapters) assert.equal(adapter.messages().filter((text) => /Verified/.test(text)).length, 0);
   await daemon.stop();
   await startDaemon();
   await Promise.all(adapters.map((adapter) => adapter.reload()));
   await Promise.all(adapters.map((adapter) => adapter.tool("list", {})));
   await collect();
   assert.deepEqual(await states(), ["completed", "completed"]);
-  assert.deepEqual((await views()).map(({ status }) => status.label), ["Rollout verified", "Rollout verified"]);
-  for (const adapter of adapters) assert.equal(adapter.messages().filter((text) => /Rollout verified/.test(text)).length, 1, adapter.name);
+  assert.deepEqual((await views()).map(({ status }) => status.label), ["Verified", "Verified"]);
+  for (const adapter of adapters) assert.equal(adapter.messages().filter((text) => /Verified/.test(text)).length, 1, adapter.name);
 
   await Promise.all(adapters.map((adapter) => adapter.reload()));
   await Promise.all(adapters.map((adapter) => adapter.tool("list", {})));
   await collect();
-  for (const adapter of adapters) assert.equal(adapter.messages().filter((text) => /Rollout verified/.test(text)).length, 1, "reload did not repeat delivery");
+  for (const adapter of adapters) assert.equal(adapter.messages().filter((text) => /Verified/.test(text)).length, 1, "reload did not repeat delivery");
 
   clock.advance(1000);
   await enroll();
@@ -233,9 +233,9 @@ try {
   assert.deepEqual(await states(), ["active", "active"], "rerun waits for its own sweep");
   await collect();
   assert.deepEqual(await states(), ["completed", "completed"]);
-  assert.deepEqual((await views()).map(({ status }) => status.label), ["Rollout verified (already matching)", "Rollout verified (already matching)"]);
+  assert.deepEqual((await views()).map(({ status }) => status.label), ["Verified (already matching)", "Verified (already matching)"]);
   for (const adapter of adapters) {
-    const verified = adapter.messages().filter((text) => /Rollout verified/.test(text));
+    const verified = adapter.messages().filter((text) => /Verified/.test(text));
     assert.equal(verified.length, 2);
     assert.match(verified[1], /already matching/);
   }
@@ -269,7 +269,7 @@ try {
   const messageCounts = adapters.map((adapter) => adapter.messages().length);
   const advance = async () => { clock.advance(10_000); await collect(); };
   await advance();
-  for (const adapter of adapters) assert.match(await adapter.tool("list", {}), /0\/5 verified · 3 rolling out · 2 waiting/);
+  for (const adapter of adapters) assert.match(await adapter.tool("list", {}), /0\/5 verified · 3 updating · 2 not applied yet/);
   assert.deepEqual(adapters.map((adapter) => adapter.messages().length), messageCounts, "fleet progress is quiet");
   for (let i = 0; i < 5; i++) await advance();
   assert.deepEqual(await states(), ["active", "active"], "fleet is still active after the batched verification pass nominates success");
@@ -294,7 +294,7 @@ try {
   await collect();
   assert.deepEqual(await states(), ["active", "active"], "a final read after daemon restart rejects a reverted Deployment");
   for (const adapter of adapters) {
-    assert.match(await adapter.tool("list", {}), /4\/5 verified · 0 rolling out · 0 waiting · 1 blocked\/stale/);
+    assert.match(await adapter.tool("list", {}), /4\/5 verified · 0 updating · 0 not applied yet · 1 stuck/);
     assert.match(adapter.messages().join("\n"), /Fleet target blocked.*newer Deployment generation/s, adapter.name);
     assert.equal(adapter.messages().filter((text) => /Fleet verified/.test(text)).length, 0);
   }
@@ -334,7 +334,7 @@ try {
   const privateData = /fake-kubectl-sensitive-stderr|fake-kubeconfig-token/;
   for (const adapter of adapters) {
     const list = await adapter.tool("list", {});
-    assert.match(list, /Waiting for exact image.*example\/web/);
+    assert.match(list, /Not applied yet.*example\/web/);
     assert.doesNotMatch(list, /Login expired/);
     assert.doesNotMatch(adapter.messages().join("\n"), privateData);
   }

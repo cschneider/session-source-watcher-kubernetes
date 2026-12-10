@@ -7,6 +7,7 @@ import { endpointBudget } from "./lib/endpoint-budget.mjs";
 import { readFleet } from "./lib/fleet.mjs";
 import { FLEET_TYPE, FLEET_UNIT, fleetId, fleetKey, fleetUrl, loadFleet, registerFleet, targetName } from "./lib/fleet-registration.mjs";
 import { KubernetesError, readPrivateJson } from "./lib/profile.mjs";
+import { phaseOf } from "./lib/view.mjs";
 import { interruptedSample, observeRollout, rolloutStatus } from "./lib/rollout.mjs";
 import { idFromUrl, keyFor, loadTarget, pinnedProfile, register, TYPE, urlFor } from "./lib/targets.mjs";
 import { MAX_CONDITIONS_BYTES } from "./lib/template-conditions.mjs";
@@ -61,7 +62,11 @@ async function read(params, signal) {
       client = createClient(profile, target.namespace, { deadline, signal: requestSignal, allowance: callAllowance, beforeRequest });
       return observeRollout(client, target, cache, final);
     });
-    const status = rolloutStatus(target, result.state, result.detail, result.alreadyMatching);
+    // Time in phase: keep the start of the current phase across reads.
+    const phase = phaseOf(result.state, result.facts);
+    const since = cache.phase === phase && Number(cache.phaseSince) > 0 ? Number(cache.phaseSince) : Date.now();
+    result.cache = { ...result.cache, phase, phaseSince: String(since) };
+    const status = rolloutStatus(target, result.state, result.detail, result.alreadyMatching, result.facts, since);
     return {
       units: { deployment: { outcome: result.outcome, items: [] } },
       cache: result.cache,
@@ -85,7 +90,7 @@ async function read(params, signal) {
       // This is a complete blocker observation, without rollout proof or a terminal state.
       return {
         units: { deployment: { outcome: "full", items: [] } },
-        status: rolloutStatus(target, "blocked-stale", error.message),
+        status: rolloutStatus(target, "blocked-stale", error.message, false, { unreachable: true }),
         cache: interruptedSample(cache),
         calls: client?.calls ?? 0,
       };
@@ -164,7 +169,12 @@ function daemon() {
       pending.set(id, controller);
       const result = await handler(params, controller.signal);
       if (!richStatus && result?.status) {
-        const { title, detail, progress, ...status } = result.status;
+        // Older watchers show no title, so the summary names what is watched.
+        const { title, detail, progress, nameForSummary, ...status } = result.status;
+        if (nameForSummary && status.summary) status.summary = `${nameForSummary}: ${status.summary}`.slice(0, 120);
+        result.status = status;
+      } else if (result?.status?.nameForSummary) {
+        const { nameForSummary, ...status } = result.status;
         result.status = status;
       }
       if (controller.signal.aborted) throw new RpcError(-32800, "Request cancelled.");
@@ -193,14 +203,15 @@ async function interactive([command, ...args]) {
     const { values } = parseArgs({ args, options: {
       targets: { type: "string", multiple: true }, image: { type: "string", multiple: true },
       "template-conditions": { type: "string", multiple: true }, "timeout-s": { type: "string", multiple: true },
+      name: { type: "string", multiple: true },
     } });
     if (!values.targets || Boolean(values.image) === Boolean(values["template-conditions"]) || Object.values(values).some((value) => value.length !== 1) ||
         (values["timeout-s"] && !/^[1-9][0-9]*$/.test(values["timeout-s"][0]))) {
-      throw new Error(`Usage: register-fleet --targets <absolute JSON path> ${intent} [--timeout-s <seconds>]`);
+      throw new Error(`Usage: register-fleet --targets <absolute JSON path> ${intent} [--timeout-s <seconds>] [--name <label>]`);
     }
     const timeout = values["timeout-s"]?.[0];
     const conditions = await readConditions(values["template-conditions"]?.[0]);
-    console.log(await registerFleet(stateDir, values.targets[0], values.image?.[0], timeout === undefined ? undefined : Number(timeout), conditions));
+    console.log(await registerFleet(stateDir, values.targets[0], values.image?.[0], timeout === undefined ? undefined : Number(timeout), conditions, values.name?.[0]));
     return;
   }
   if (command === "fleet-targets") {
