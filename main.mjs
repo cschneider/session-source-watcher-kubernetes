@@ -66,7 +66,9 @@ async function read(params, signal) {
       units: { deployment: { outcome: result.outcome, items: [] } },
       cache: result.cache,
       calls: client.calls,
-      status,
+      // Refresh the label within the verification phase on the final sweep.
+      // The terminal event below is the sole verified transition.
+      status: result.state === "verified" ? { ...status, state: "verifying" } : status,
       ...(result.state === "verifying" ? { nextDueS: { deployment: 30 } } : {}),
       ...(result.terminal ? { terminal: result.terminal } : {}),
       ...(result.state === "verified" ? { terminalEvent: { category: "state", summary: {

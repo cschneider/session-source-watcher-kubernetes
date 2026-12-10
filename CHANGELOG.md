@@ -1,5 +1,13 @@
 # Release notes
 
+## 1.1.0
+
+**Minimum compatible Session Source Watcher: 0.6.15.**
+
+- Watch a fixed fleet for one exact image with a stable target count, bounded polling and a fresh final verification pass. Fleet completion and expiry summarize the remaining targets when applicable.
+- Verify selected Pod template conditions on one Deployment or a fleet: exact regular-container order and named mount-path presence or absence. Completion still requires the live Pods to match the verified rollout.
+- Show the verified title on a completed Deployment watch, including an already-matching rollout. The final sweep still emits exactly one completion update.
+
 ## 1.0.0
 
 **Minimum compatible Session Source Watcher: 0.6.15.** This version provides first-read freshness and final-sweep confirmation. Protocol remains 1.

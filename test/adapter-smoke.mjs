@@ -165,11 +165,12 @@ try {
     await daemon.collect();
     await daemon.deliver();
   }
-  const states = async () => {
+  const views = async () => {
     const sessions = await admin("sessions.list", {});
     const lists = await Promise.all(sessions.map(({ id }) => admin("watch.list", { session: id })));
-    return lists.flatMap(({ watches }) => watches.map(({ state }) => state));
+    return lists.flatMap(({ watches }) => watches);
   };
+  const states = async () => (await views()).map(({ state }) => state);
   assert.deepEqual(await states(), [], "registration is not enrollment");
   const enroll = () => Promise.all(adapters.map((adapter) => adapter.tool("add", { source: url, reason: "Synthetic rollout" })));
   daemon.app.firstReadWaitMs = 3000;
@@ -214,6 +215,7 @@ try {
   await Promise.all(adapters.map((adapter) => adapter.tool("list", {})));
   await collect();
   assert.deepEqual(await states(), ["completed", "completed"]);
+  assert.deepEqual((await views()).map(({ status }) => status.label), ["Rollout verified", "Rollout verified"]);
   for (const adapter of adapters) assert.equal(adapter.messages().filter((text) => /Rollout verified/.test(text)).length, 1, adapter.name);
 
   await Promise.all(adapters.map((adapter) => adapter.reload()));
@@ -231,6 +233,7 @@ try {
   assert.deepEqual(await states(), ["active", "active"], "rerun waits for its own sweep");
   await collect();
   assert.deepEqual(await states(), ["completed", "completed"]);
+  assert.deepEqual((await views()).map(({ status }) => status.label), ["Rollout verified (already matching)", "Rollout verified (already matching)"]);
   for (const adapter of adapters) {
     const verified = adapter.messages().filter((text) => /Rollout verified/.test(text));
     assert.equal(verified.length, 2);
