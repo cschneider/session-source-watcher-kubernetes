@@ -100,3 +100,10 @@ CI runs the fixture tests, protocol conformance and an adapter smoke test on the
 SSW_CLI=/path/to/watcher/dist/cli/main.js \
   SSW_PLUGIN_DIR=/path/to/unpacked/package npm run test:adapter-smoke
 ```
+
+## Releasing
+
+1. In a pull request, bump `version` in `package.json` and `plugin.json` and add the release notes to `CHANGELOG.md`. Merge after CI passes.
+2. Tag the merge commit (`git tag v1.2.3 <sha> && git push origin v1.2.3`), run `npm pack`, and write `SHA256SUMS` with `shasum -a 256 *.tgz`.
+3. Publish: `gh release create v1.2.3 <package>.tgz SHA256SUMS --title v1.2.3 --notes-file <notes>`.
+4. Publish it to watchers: `scripts/publish-ssw-release.sh v1.2.3`. It checks the tag against `plugin.json`, records the package's SHA-256 in `ssw-release.json` on the `release` branch and pushes that branch. Watchers whose plugin list includes this repository install it at their next `ssw plugin sync` (daemon start, then every six hours).
