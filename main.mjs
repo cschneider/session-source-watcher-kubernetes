@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 import { parseArgs } from "node:util";
 import { createInterface } from "node:readline";
+import { isAbsolute } from "node:path";
 import { createClient } from "./lib/client.mjs";
 import { endpointBudget } from "./lib/endpoint-budget.mjs";
 import { readFleet } from "./lib/fleet.mjs";
 import { FLEET_TYPE, FLEET_UNIT, fleetId, fleetKey, fleetUrl, loadFleet, registerFleet, targetName } from "./lib/fleet-registration.mjs";
-import { KubernetesError } from "./lib/profile.mjs";
+import { KubernetesError, readPrivateJson } from "./lib/profile.mjs";
 import { interruptedSample, observeRollout, rolloutStatus } from "./lib/rollout.mjs";
 import { idFromUrl, keyFor, loadTarget, pinnedProfile, register, TYPE, urlFor } from "./lib/targets.mjs";
+import { MAX_CONDITIONS_BYTES } from "./lib/template-conditions.mjs";
 import manifest from "./plugin.json" with { type: "json" };
 
 const stateDir = process.env.SSW_PLUGIN_STATE_DIR;
@@ -69,7 +71,7 @@ async function read(params, signal) {
       ...(result.terminal ? { terminal: result.terminal } : {}),
       ...(result.state === "verified" ? { terminalEvent: { category: "state", summary: {
         what: status.label,
-        detail: `${target.namespace}/${target.deployment} · ${target.container}: ${target.image}`,
+        detail: `${target.namespace}/${target.deployment} · ${target.conditions ? "Ready Pods from the matching template" : `${target.container}: ${target.image}`}`,
         url: urlFor(locator.id),
       } } } : {}),
     };
@@ -161,17 +163,26 @@ function daemon() {
   });
 }
 
+async function readConditions(path) {
+  if (path === undefined) return undefined;
+  if (!isAbsolute(path)) throw new Error("Specify an absolute path to the owner-only template conditions JSON file.");
+  return readPrivateJson(path, MAX_CONDITIONS_BYTES);
+}
+
 async function interactive([command, ...args]) {
+  const intent = "(--image <reference> | --template-conditions <absolute JSON path>)";
   if (command === "register-fleet") {
     const { values } = parseArgs({ args, options: {
-      targets: { type: "string", multiple: true }, image: { type: "string", multiple: true }, "timeout-s": { type: "string", multiple: true },
+      targets: { type: "string", multiple: true }, image: { type: "string", multiple: true },
+      "template-conditions": { type: "string", multiple: true }, "timeout-s": { type: "string", multiple: true },
     } });
-    if (!values.targets || !values.image || Object.values(values).some((value) => value.length !== 1) ||
+    if (!values.targets || Boolean(values.image) === Boolean(values["template-conditions"]) || Object.values(values).some((value) => value.length !== 1) ||
         (values["timeout-s"] && !/^[1-9][0-9]*$/.test(values["timeout-s"][0]))) {
-      throw new Error("Usage: register-fleet --targets <absolute JSON path> --image <reference> [--timeout-s <seconds>]");
+      throw new Error(`Usage: register-fleet --targets <absolute JSON path> ${intent} [--timeout-s <seconds>]`);
     }
     const timeout = values["timeout-s"]?.[0];
-    console.log(await registerFleet(stateDir, values.targets[0], values.image[0], timeout === undefined ? undefined : Number(timeout)));
+    const conditions = await readConditions(values["template-conditions"]?.[0]);
+    console.log(await registerFleet(stateDir, values.targets[0], values.image?.[0], timeout === undefined ? undefined : Number(timeout), conditions));
     return;
   }
   if (command === "fleet-targets") {
@@ -180,9 +191,9 @@ async function interactive([command, ...args]) {
     for (const [index, target] of targets.entries()) console.log(`#${index + 1} ${targetName(target)}`);
     return;
   }
-  const usage = "register --kubeconfig <absolute JSON path> --context <context> --namespace <namespace> --deployment <name> --container <name> --image <reference> [--min-generation <number>]";
+  const usage = "register --kubeconfig <absolute JSON path> --context <context> --namespace <namespace> --deployment <name> (--container <name> --image <reference> | --template-conditions <absolute JSON path>) [--min-generation <number>]";
   if (command !== "register") throw new Error(`Usage: ${usage}`);
-  const options = Object.fromEntries(["kubeconfig", "context", "namespace", "deployment", "container", "image", "min-generation"]
+  const options = Object.fromEntries(["kubeconfig", "context", "namespace", "deployment", "container", "image", "template-conditions", "min-generation"]
     .map((key) => [key, { type: "string", multiple: true }]));
   let values;
   try {
@@ -194,9 +205,10 @@ async function interactive([command, ...args]) {
   const input = Object.fromEntries(Object.entries(values).map(([key, value]) => [key, value[0]]));
   const minimum = input["min-generation"];
   if (minimum !== undefined && !/^[1-9][0-9]*$/.test(minimum)) throw new Error(`Usage: ${usage}`);
+  const conditions = await readConditions(input["template-conditions"]);
   let url;
   try {
-    url = await register(stateDir, { ...input, minGeneration: minimum === undefined ? null : Number(minimum) });
+    url = await register(stateDir, { ...input, conditions, minGeneration: minimum === undefined ? null : Number(minimum) });
   } catch (error) {
     if (error instanceof KubernetesError) throw error;
     throw new Error(`Could not persist or validate the target. Usage: ${usage}`);

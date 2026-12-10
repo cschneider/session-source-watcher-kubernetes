@@ -9,6 +9,7 @@ import { fleetId, loadFleet, registerFleet } from "../lib/fleet-registration.mjs
 import { KubernetesError } from "../lib/profile.mjs";
 import { fakeApi } from "./fake-api.mjs";
 import { fleetMembers } from "./fleet-fixture.mjs";
+import { conditions, setTemplate } from "./template-fixture.mjs";
 
 const signal = new AbortController().signal;
 
@@ -189,4 +190,50 @@ test("stale and unreadable targets remain in the denominator; expiry lists the u
   const expired = await read(true);
   assert.equal(expired.terminal, "fleet-expired");
   assert.match(expired.terminalEvent.summary.quote, /Still unverified \(fleet target numbers\): 1–2/);
+});
+
+test("one template fleet tracks independently converging namespaces on the same origin", async (t) => {
+  const api = await fakeApi();
+  t.after(api.close);
+  const members = [...fleetMembers(api, 3).values()];
+  const [matching, wrong, partial] = members;
+  setTemplate(matching);
+  setTemplate(wrong, { mountedOn: "sidecar" });
+  setTemplate(partial);
+  partial.pods[1].status.conditions[0].status = "False";
+  const path = join(api.dir, "fleet.json");
+  const entries = members.map(({ target: { kubeconfig, context, namespace, deployment } }) => ({ kubeconfig, context, namespace, deployment }));
+  await writeFile(path, JSON.stringify(entries), { mode: 0o600 });
+  const url = await registerFleet(api.state, path, undefined, undefined, conditions);
+  const fleet = await loadFleet(api.state, fleetId(url));
+  assert.equal(new Set(fleet.targets.map(({ namespace }) => namespace)).size, 3);
+  assert.equal(new Set(fleet.targets.map(({ budgetKey }) => budgetKey)).size, 1);
+  const startedAt = Date.now();
+  let now = startedAt;
+  let cache = {};
+  const budget = endpointBudget(api.state);
+  const read = async (final = false) => {
+    const result = await readFleet(fleet, { cache, startedAt, now, final, deadline: Date.now() + 5000 }, budget, signal, url);
+    now += 10_000;
+    cache = result.cache;
+    return result;
+  };
+  for (let round = 0; round < 4; round++) assert.equal((await read()).terminal, undefined);
+  const rollout = await read();
+  assert.equal(rollout.status.label, "Fleet template rollout");
+  assert.match(rollout.status.summary, /1\/3 verified · 1 rolling out · 1 waiting · 0 blocked/);
+  const incomplete = await read(true);
+  assert.equal(incomplete.terminalEvent, undefined);
+
+  setTemplate(wrong, { generation: 4 });
+  partial.pods[1].status.conditions[0].status = "True";
+  let result;
+  for (let round = 0; round < 10 && !result?.terminal; round++) result = await read();
+  assert.equal(result?.terminal, "verified");
+  assert.equal(result.terminalEvent, undefined);
+  const final = await read(true);
+  assert.equal(final.terminal, "verified");
+  assert.match(final.terminalEvent.summary.detail, /3\/3 verified/);
+  assert.match(final.terminalEvent.summary.quote, /Already matching throughout observation: 2\/3/);
+  assert.ok(api.calls.every(({ method }) => method === "GET"));
 });
