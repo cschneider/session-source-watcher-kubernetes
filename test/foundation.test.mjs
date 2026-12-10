@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
-import { readFile, stat } from "node:fs/promises";
+import { readFile, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { test } from "node:test";
@@ -12,6 +12,7 @@ import { createClient, MAX_PAGES } from "../lib/client.mjs";
 import { loadProfile } from "../lib/profile.mjs";
 import { idFromUrl, keyFor, register, TYPE } from "../lib/targets.mjs";
 import { converged, deployment, deploymentPath, fakeApi, podsPath, replicaSetsPath } from "./fake-api.mjs";
+import { conditions, setTemplate } from "./template-fixture.mjs";
 
 const main = fileURLToPath(new URL("../main.mjs", import.meta.url));
 const exec = promisify(execFile);
@@ -122,6 +123,99 @@ test("target registration and RPC reads", { timeout: 15_000 }, async (t) => {
   } finally {
     await fixture.close();
   }
+});
+
+test("template watches separate same-image intent from ready Pods and report a preexisting match", { timeout: 15_000 }, async (t) => {
+  const fixture = await fakeApi();
+  t.after(fixture.close);
+  const { kubeconfig, context, namespace, deployment, image } = fixture.target;
+  const base = { kubeconfig, context, namespace, deployment };
+  const wrong = converged(fixture);
+  setTemplate(wrong, { mountedOn: "sidecar" });
+  const reversed = converged(fixture);
+  setTemplate(reversed, { reversed: true });
+  const both = converged(fixture);
+  setTemplate(both, { mountedOn: "both" });
+  const intended = converged(fixture);
+  setTemplate(intended, { generation: 4 });
+  let observed = wrong;
+  fixture.respond = ({ path }) => {
+    if (path === deploymentPath) return { body: observed.current };
+    if (path === replicaSetsPath) return { body: fixture.list("ReplicaSetList", observed.sets) };
+    assert.equal(path, podsPath);
+    return { body: fixture.list("PodList", observed.pods) };
+  };
+  const file = join(fixture.dir, "conditions.json");
+  await writeFile(file, JSON.stringify(conditions), { mode: 0o600 });
+  const { stdout } = await exec(process.execPath, [main, "register", "--kubeconfig", kubeconfig, "--context", context,
+    "--namespace", namespace, "--deployment", deployment, "--template-conditions", file], {
+    env: { ...process.env, SSW_PLUGIN_MODE: "interactive", SSW_PLUGIN_STATE_DIR: fixture.state },
+  });
+  const url = stdout.trim();
+  assert.equal(await register(fixture.state, { ...base, conditions: conditions.toReversed() }), url);
+  assert.notEqual(await register(fixture.state, { ...base, conditions: conditions.slice(1) }), url);
+  const before = fixture.calls.length;
+  for (const invalid of [[], [{ type: "jsonpath", expression: "$.spec" }], [{ ...conditions[0], script: "true" }],
+    [{ type: "container-order", containers: ["web", "web"] }], [conditions[1], { ...conditions[1], present: false }],
+    [{ ...conditions[1], path: "relative" }], [{ ...conditions[1], present: "false" }]]) {
+    await assert.rejects(register(fixture.state, { ...base, conditions: invalid }));
+  }
+  await assert.rejects(register(fixture.state, { ...base, conditions, image, container: "web" }), /or an exact image/);
+  assert.equal(fixture.calls.length, before, "invalid intent makes no network calls");
+
+  const plugin = rpc(t, fixture);
+  const locator = { id: idFromUrl(url) };
+  const { result: { account } } = await plugin.request("resolveAccount", { type: TYPE, locator });
+  const sample = async (cache = {}, final = false) => {
+    const reply = await plugin.request("read", { type: TYPE, locator, key: keyFor(locator.id), account, dueUnits: ["deployment"],
+      deadline: Date.now() + 5000, cache, final });
+    assert.ok(reply.result, JSON.stringify(reply.error));
+    return reply.result;
+  };
+  let result;
+  for (observed of [wrong, reversed, both]) {
+    result = await sample(result?.cache);
+    assert.equal(result.status.state, "waiting-for-template");
+    assert.equal(result.calls, 1);
+  }
+
+  observed = { ...intended, sets: wrong.sets, pods: wrong.pods };
+  result = await sample(result.cache);
+  assert.equal(result.status.label, "Template applied");
+  assert.match(result.status.summary, /controller-owned ReplicaSet/);
+  assert.equal(result.terminal, undefined);
+  observed = { ...intended, pods: [intended.pods[0], wrong.pods[1]] };
+  result = await sample(result.cache);
+  assert.match(result.status.summary, /1\/2/);
+  assert.equal(result.terminal, undefined);
+  const withWrongMount = { ...intended.pods[1], spec: wrong.pods[1].spec };
+  observed = { ...intended, pods: [intended.pods[0], withWrongMount] };
+  result = await sample(result.cache);
+  assert.match(result.status.summary, /1\/2/, "an owned, ready Pod with mutated mounts does not count");
+  observed = intended;
+  const nominate = async (cache) => {
+    const verifying = await sample(cache);
+    assert.equal(verifying.status.state, "verifying");
+    assert.equal(verifying.terminal, undefined);
+    const nominated = await sample(verifying.cache);
+    assert.equal(nominated.terminal, "verified");
+    assert.equal(nominated.terminalEvent, undefined);
+    return nominated;
+  };
+  const nominated = await nominate(result.cache);
+  const verified = await sample(nominated.cache, true);
+  assert.equal(verified.status.label, "Rollout verified");
+  assert.match(verified.terminalEvent.summary.detail, /Ready Pods from the matching template/);
+  assert.ok([wrong, intended].every(({ current }) => current.spec.template.spec.containers.find(({ name }) => name === "web").image === image));
+
+  const already = await nominate({});
+  assert.equal(already.status.label, "Template already matching");
+  assert.equal((await sample(already.cache, true)).status.label, "Rollout verified (already matching)");
+  observed = structuredClone(wrong);
+  observed.current.metadata.generation = 5;
+  const reverted = await sample(already.cache, true);
+  assert.equal(reverted.status.state, "superseded");
+  assert.equal(reverted.terminalEvent, undefined);
 });
 
 test("exact image evidence is consecutive, sweep-fenced and independent of the plugin process", { timeout: 30_000 }, async (t) => {

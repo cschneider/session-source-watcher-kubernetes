@@ -34,7 +34,16 @@ try {
   await writeFile(targets, JSON.stringify([{ kubeconfig, context, namespace, deployment, container }]), { mode: 0o600 });
   const fleet = (await ssw("plugin", "run", "kubernetes", "register-fleet", "--targets", targets, "--image", image)).trim();
   assert.ok(fleetId(fleet));
-  const output = await ssw("plugin", "check", root, "--url", url, "--url", fleet, "--state-dir", join(env.SSW_STATE_DIR, "plugin-state", "kubernetes"));
+  const conditions = join(fixture.dir, "conditions.json");
+  await writeFile(conditions, JSON.stringify([{ type: "container-order", containers: [container] }]), { mode: 0o600 });
+  const template = (await ssw("plugin", "run", "kubernetes", "register", "--kubeconfig", kubeconfig,
+    "--context", context, "--namespace", namespace, "--deployment", deployment, "--template-conditions", conditions)).trim();
+  assert.ok(idFromUrl(template));
+  await writeFile(targets, JSON.stringify([{ kubeconfig, context, namespace, deployment }]));
+  const templateFleet = (await ssw("plugin", "run", "kubernetes", "register-fleet", "--targets", targets, "--template-conditions", conditions)).trim();
+  assert.ok(fleetId(templateFleet));
+  const output = await ssw("plugin", "check", root, "--url", url, "--url", fleet, "--url", template, "--url", templateFleet,
+    "--state-dir", join(env.SSW_STATE_DIR, "plugin-state", "kubernetes"));
   process.stdout.write(output);
   assert.doesNotMatch(output, /\bSKIP\b/i, "fixture conformance must exercise reads, not skip them");
   assert.ok(fixture.calls.length >= 5, "conformance exercised the fake API, not only protocol schemas");

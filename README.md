@@ -1,6 +1,6 @@
 # Kubernetes source plugin for Session Source Watcher
 
-An opt-in [protocol 1 source plugin](https://github.com/cschneider/session-source-watcher/blob/8a19f3f39654aeba6b8e13291598c91bcdf28de5/docs/plugin-api.md) for exact-image rollout verification of individual namespaced `apps/v1` Deployments and fixed fleets. Register an explicit Deployment or fleet to get a local, opaque watcher URL. The URL is a locator; it never becomes a network destination. Registration does not enroll a watch.
+An opt-in [protocol 1 source plugin](https://github.com/cschneider/session-source-watcher/blob/8a19f3f39654aeba6b8e13291598c91bcdf28de5/docs/plugin-api.md) for verifying exact-image or selected Pod template rollouts of individual namespaced `apps/v1` Deployments and fixed fleets. Register an explicit Deployment or fleet to get a local, opaque watcher URL. The URL is a locator; it never becomes a network destination. Registration does not enroll a watch.
 
 ## Install and register
 
@@ -51,10 +51,37 @@ The fleet uses the same verification predicate as a single Deployment. Once ever
 
 The fleet reports a timeout separately from success and lists the numbers of targets still unverified. The default is 48 hours after enrollment; set `--timeout-s` at registration to change it (60 seconds to six days). Use `ssw plugin run kubernetes fleet-targets <k8s-fleet URL>` to resolve those numbers to the fixed list. Keep the watcher's own `policy.expiresAt`, if set, later than the fleet timeout so the plugin can deliver its expiry summary. If the watcher expires the subscription first, the panel retains the last reported counts. The default stop conditions are `verified` and `fleet-expired`.
 
+### Watch selected Pod template fields
+
+For a rollout that keeps the same images, use `--template-conditions` with an absolute path to an owner-only JSON file (mode `0600`). The file contains 1–16 conditions, all of which must match:
+
+```json
+[
+  { "type": "container-order", "containers": ["app", "sidecar"] },
+  { "type": "volume-mount", "container": "app", "path": "/var/run/example", "present": true },
+  { "type": "volume-mount", "container": "sidecar", "path": "/var/run/example", "present": false }
+]
+```
+
+`container-order` checks the complete order of regular containers (`spec.containers`, up to 32 names). `volume-mount` checks the literal mount path on the named regular container; the container must exist even when `present` is `false`. Neither condition inspects the image or mount source. Use both presence and absence when a mount must move from one container to another. Other fields, expressions and scripts are rejected.
+
+```sh
+ssw plugin run kubernetes register \
+  --kubeconfig /absolute/path/to/watcher-config.json --context example-context \
+  --namespace example --deployment web --template-conditions /absolute/path/to/conditions.json
+
+ssw plugin run kubernetes register-fleet --targets /absolute/path/to/fleet.json \
+  --template-conditions /absolute/path/to/conditions.json
+```
+
+Omit `--image` and `--container` for template watches. Omit `container` from every fleet entry; the same conditions apply to each explicitly listed Deployment. Identical conditions reuse the same opaque URL regardless of clause order. `--min-generation` remains available for single targets.
+
+The single watch reports **Template applied** when the Deployment meets the conditions and verifies separately that enough ready Pods come from the matching ReplicaSet. Fleet counts distinguish waiting targets from those rolling out and those verified. A template that already matched on the first observation still needs ready Pods and a final sweep. Completion reports whether the template was already matching (the count for fleets); matching state does not identify which change produced it.
+
 ## Verification and delivery
 
 - The Deployment must be unpaused and observed at its current generation (and at or above the optional minimum). Desired replicas must be positive, and updated, total and available replicas must each equal desired. The controller must not report `ProgressDeadlineExceeded` for the current generation.
-- One non-deleting ReplicaSet must be controller-owned by the pinned Deployment and match its desired template, ignoring the `pod-template-hash` label. The required number of distinct Pods must be controller-owned by that ReplicaSet, non-deleting, `Running` and `Ready`. The named regular container must be running and ready and carry the literal requested reference in both Pod spec and container status. A runtime-rewritten reference is not treated as an exact match; use the reference reported by both surfaces. A tag does not prove a specific digest.
+- One non-deleting ReplicaSet must be controller-owned by the pinned Deployment and match its desired template, ignoring the `pod-template-hash` label. The required number of distinct Pods must be controller-owned by that ReplicaSet, non-deleting, `Running` and `Ready`. With template conditions, the Pods must also match those conditions; for instance, an admission-injected regular container can prevent an exact-order match. With an exact image, the named regular container must be running and ready and carry the literal requested reference in both Pod spec and container status. A runtime-rewritten reference is not treated as an exact match; use the reference reported by both surfaces. A tag does not prove a specific digest.
 - A second Deployment GET must confirm the same UID, generation, template and converged status after the child reads. Two consecutive complete samples of the same rollout nominate verification. A separate fresh final sweep must confirm it before the watch completes. Partial, failed, or contradictory reads break the streak. An already-matching rollout follows the same checks and gets an explicit completion label.
 - Waiting, progressing and verifying statuses are quiet in chat. Persistent pause, stale/blocked rollout and supersession changes are delivered after the watcher's status debounce. Transport, authentication and coverage failures are reflected in watch health. Only `verified` ends a default watch. Include the `state` category (selected by default) for completion in chat. An explicit `until: []` keeps watching without a completion message. To use the v1 defaults on an older watch, enroll a new watch with the registered URL.
 
