@@ -1,6 +1,14 @@
 # Release notes
 
-## 1.2.0 (unreleased)
+## 1.3.0
+
+**Minimum compatible Session Source Watcher: 0.6.15.** Readable titles need 0.6.18 or later.
+
+- Name each watch readably instead of by its opaque URL: a Deployment shows as `<deployment> @ <context>`, with `<namespace> · <container> :<tag> · generation ≥N` as a second line.
+- Show fleet progress as a bar of verified, rolling, waiting and blocked targets, titled `<deployment> :<tag> · N targets`.
+- Older watchers and unreleased `dev` builds receive the previous status without these fields.
+
+## 1.2.0
 
 **Minimum compatible Session Source Watcher: 0.6.15.** Requires `kubectl` on `PATH` when registering.
 
