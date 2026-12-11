@@ -2,9 +2,23 @@
 
 An opt-in [protocol 1 source plugin](https://github.com/cschneider/session-source-watcher/blob/8a19f3f39654aeba6b8e13291598c91bcdf28de5/docs/plugin-api.md) for verifying exact-image or selected Pod template rollouts of individual namespaced `apps/v1` Deployments and fixed fleets. Register an explicit Deployment or fleet to get a local, opaque watcher URL. The URL is a locator; it never becomes a network destination. Registration does not enroll a watch.
 
-## Install and register
+Agents using or changing this plugin: read [AGENTS.md](AGENTS.md) first.
 
-Requires Session Source Watcher **0.6.15 or later**, Node.js 22.13 or later, and `kubectl` on macOS or Linux. Install this version from a checkout with `ssw plugin install .`, or run `npm pack`, extract the archive, and install the extracted directory with `ssw plugin install ./package`.
+## Install
+
+Requires Session Source Watcher **0.6.15 or later** (0.6.18 or later for watch titles, detail lines and progress bars), Node.js 22.13 or later, and `kubectl` on macOS or Linux.
+
+To follow published releases, add this repository to the watcher's [plugin list](https://github.com/cschneider/session-source-watcher/blob/main/docs/plugin-api.md#published-releases-and-plugin-lists):
+
+```json
+{ "plugins": [ { "repo": "github.com/cschneider/session-source-watcher-kubernetes" } ] }
+```
+
+The release file lives on the default `release` branch, so the entry needs no `ref`. Run `ssw plugin sync --list <file>` once, or set `pluginList` in the watcher's settings so the daemon syncs at start and every six hours. To install an unreleased version instead, run `ssw plugin install .` from a checkout, or `npm pack`, extract the archive and run `ssw plugin install ./package`. `ssw plugin list` shows the installed version.
+
+Installing the plugin starts nothing: the daemon contacts a cluster only for targets you register and enroll.
+
+## Register and watch a Deployment
 
 Use the same trusted kubeconfig and authentication you use with `kubectl`. By default, registration records the kubeconfig paths from `KUBECONFIG` or `~/.kube/config`; pass `--kubeconfig /absolute/path/to/config` to select one file. YAML and JSON both work. Register the exact context and namespace:
 
