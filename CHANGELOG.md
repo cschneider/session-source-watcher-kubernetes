@@ -1,5 +1,10 @@
 # Release notes
 
+## 1.5.0
+
+- Image fleets verify Deployment convergence with one GET per sample and label the result Deployment-level. Standalone watches and template-condition fleets still verify Pod-level evidence. Active image fleets build a fresh evidence streak after upgrading.
+- Process up to ten image-fleet targets per batch with a shared ten-check concurrency ceiling and one sample at a time per origin. Existing call budgets, the 30-minute freshness window, the complete sweep and the final oldest-evidence recheck remain in force.
+
 ## 1.4.2
 
 - Let two polling reads run concurrently. Fleet batches take available API origins first and back off incomplete targets without pausing unrelated targets. Per-read and per-origin call limits are unchanged.

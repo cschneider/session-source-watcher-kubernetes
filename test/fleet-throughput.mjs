@@ -19,7 +19,7 @@ const { installPlugin, pluginStateDir } = await fromWatcher("plugin/install.js")
 const source = process.env.SSW_PLUGIN_DIR ?? fileURLToPath(new URL("../", import.meta.url));
 
 const scenario = process.argv[2] ?? "healthy";
-assert.ok(["healthy", "disrupted"].includes(scenario));
+assert.ok(["healthy", "disrupted", "shared"].includes(scenario));
 const fullHorizonMs = 1_850_000;
 const horizonMs = process.argv[3] === undefined ? fullHorizonMs : Number(process.argv[3]) * 1000;
 assert.ok(Number.isSafeInteger(horizonMs) && horizonMs > 0);
@@ -27,7 +27,7 @@ const fixtures = [];
 let daemon;
 let connection;
 try {
-  for (let index = 0; index < 6; index++) fixtures.push(await fakeApi());
+  for (let index = 0; index < (scenario === "shared" ? 1 : 6); index++) fixtures.push(await fakeApi());
   const { dir, target } = fixtures[0];
   const paths = resolvePaths({ SSW_STATE_DIR: join(dir, "w") });
   const plugin = join(dir, "candidate");
@@ -50,7 +50,7 @@ await import("./main.mjs");\n`);
   await writeFile(manifestPath, JSON.stringify(manifest));
   installPlugin(paths, plugin, []);
   const inputs = [[], []];
-  const sharedTargets = [8, 24, 23, 24];
+  const sharedTargets = scenario === "shared" ? [80] : [8, 24, 23, 24];
   const start = () => (startedAt === undefined ? 0 : clock.now() - startedAt);
   let startedAt;
   let observing = false;
@@ -92,7 +92,7 @@ await import("./main.mjs");\n`);
           return; // Hold open until the client's command timeout.
         }
       }
-      return { ...routes.get(name)(call), delay: !observing ? 0 : origin === 0 ? 1600 : 35 };
+      return { ...routes.get(name)(call), delay: !observing ? 0 : origin === 0 && scenario !== "shared" ? 1600 : 35 };
     };
   }
   const urls = [];
@@ -173,10 +173,14 @@ await import("./main.mjs");\n`);
     const outcome = (fleet) => outcomes.get(rows().find(({ source_url }) => source_url === urls[fleet]).id);
     assert.equal(outcome(0)?.terminal, "verified");
     assert.ok(outcome(0).elapsedMs < 1_800_000 && outcome(0).oldestMs < 1_800_000);
-    assert.equal(outcome(1)?.terminal, scenario === "healthy" ? "verified" : "fleet-expired");
-    assert.equal(outcome(1).complete, scenario === "healthy" ? 80 : 79);
+    assert.equal(outcome(1)?.terminal, scenario === "disrupted" ? "fleet-expired" : "verified");
+    assert.equal(outcome(1).complete, scenario === "disrupted" ? 79 : 80);
     assert.ok(fixtures.every(({ peakRequests, calls }) => peakRequests === 1 && calls.length <= 600));
-    assert.equal(peakRequests, 2);
+    assert.ok(scenario === "shared" ? peakRequests === 1 : peakRequests > 2 && peakRequests <= 10);
+    assert.ok(fixtures.every(({ calls }) => calls.every(({ path }) => /\/deployments\/web-\d+$/.test(path))));
+    if (scenario !== "disrupted") {
+      assert.deepEqual(budgets.map(({ used }) => used).sort(), [241, 241]);
+    }
     assert.ok(budgets.every(({ reserved, used }) => reserved === 0 && used <= manifest.budget.callsPerHour));
     assert.equal(fixtures.reduce((sum, { calls }) => sum + calls.length, 0), budgets.reduce((sum, { used }) => sum + used, 0));
     if (scenario === "disrupted") {

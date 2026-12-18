@@ -25,7 +25,7 @@ export function converged(fixture) {
   current.spec.replicas = 2;
   current.spec.template.metadata = { labels: { app: "web" } };
   current.spec.template.spec.containers[0].image = fixture.target.image;
-  current.status = { observedGeneration: 2, updatedReplicas: 2, replicas: 2, availableReplicas: 2 };
+  current.status = { observedGeneration: 2, updatedReplicas: 2, replicas: 2, readyReplicas: 2, availableReplicas: 2 };
   const owner = (kind, metadata) => ({ kind, apiVersion: "apps/v1", name: metadata.name, uid: metadata.uid, controller: true });
   const rs = {
     apiVersion: "apps/v1", kind: "ReplicaSet",

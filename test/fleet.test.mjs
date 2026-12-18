@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
-import { endpointBudget } from "../lib/endpoint-budget.mjs";
+import { endpointBudget, MAX_ACTIVE_SAMPLES } from "../lib/endpoint-budget.mjs";
 import { FRESHNESS_MS, readFleet } from "../lib/fleet.mjs";
 import { fleetId, loadFleet, registerFleet } from "../lib/fleet-registration.mjs";
 import { KubernetesError } from "../lib/profile.mjs";
@@ -20,7 +20,9 @@ function assertCounts(result, total, expected) {
   assert.equal(progress.total, total);
   assert.equal(progress.done, verified);
   assert.equal(counts.reduce((sum, count) => sum + count, 0), total);
-  assert.equal(summary, `${verified}/${total} verified · ${ready} ready, awaiting confirmation · ${updating} updating · ${waiting} not applied yet · ${stuck} stuck · ${observing} observing`);
+  assert.equal(summary, result.cache.evidence === "deployment-v1"
+    ? `Deployment-level · ${verified}/${total} verified · ${ready} ready · ${updating} updating · ${waiting} waiting · ${stuck} stuck · ${observing} observing`
+    : `${verified}/${total} verified · ${ready} ready, awaiting confirmation · ${updating} updating · ${waiting} not applied yet · ${stuck} stuck · ${observing} observing`);
   if (expected) assert.deepEqual(counts, expected);
 }
 
@@ -30,6 +32,73 @@ async function enroll(api, targets, timeout) {
   const url = await registerFleet(api.state, file, api.target.image, timeout);
   return { url, fleet: await loadFleet(api.state, fleetId(url)), cache: {} };
 }
+
+test("an image fleet reads only the Deployment, with strict convergence and fresh evidence after upgrade", async (t) => {
+  const api = await fakeApi();
+  t.after(api.close);
+  const [member] = fleetMembers(api, 1).values();
+  const original = structuredClone(member.current);
+  const { fleet, url } = await enroll(api, [member.target]);
+  const budget = endpointBudget(api.state);
+  const startedAt = Date.now();
+  const read = (cache = {}, final = false) => {
+    const now = Date.now();
+    return readFleet(fleet, { cache, final, startedAt, now, deadline: now + 20_000, callAllowance: 1 }, budget, signal, url);
+  };
+  api.calls.length = 0;
+  for (const field of ["observedGeneration", "replicas", "updatedReplicas", "readyReplicas", "availableReplicas"]) {
+    for (const value of [undefined, 1, 3]) {
+      member.current.status = { ...original.status, [field]: value };
+      const result = await read();
+      assert.equal(result.calls, 1);
+      assert.equal(JSON.parse(result.cache.t0).state, "progressing", `${field} = ${value}`);
+    }
+  }
+  member.current = structuredClone(original);
+  member.current.spec.template.spec.containers[0].image = `${original.spec.template.spec.containers[0].image}-different`;
+  assert.equal(JSON.parse((await read()).cache.t0).state, "waiting-for-image");
+  member.current = original;
+  const first = await read();
+  const second = await read(first.cache);
+  assert.ok(second.cache.sweep);
+  const swept = await read(second.cache);
+  assert.equal(swept.terminal, "verified");
+  const { evidence, ...legacyCache } = swept.cache;
+  const upgrade = await read(legacyCache, true);
+  assert.equal(upgrade.terminalEvent, undefined);
+  assert.equal(upgrade.cache.sweep, undefined);
+  assert.equal(JSON.parse(upgrade.cache.t0).rollout.nominated, undefined);
+  const confirmed = await read(swept.cache, true);
+  assert.equal(confirmed.calls, 1);
+  assert.match(confirmed.terminalEvent.summary.what, /Deployment-level/);
+  assert.match(confirmed.terminalEvent.summary.quote, /running Pod images were not inspected/);
+  assert.ok(api.calls.every(({ path }) => path.endsWith(`/deployments/${member.target.deployment}`)));
+});
+
+test("the concurrency ceiling is shared across origins and waiting checks release their slots", async (t) => {
+  const api = await fakeApi();
+  t.after(api.close);
+  const budget = endpointBudget(api.state);
+  const full = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  let running = 0;
+  let peak = 0;
+  const checks = Array.from({ length: 14 }, (_, index) => budget.run(`k8s:${String(index).padStart(64, "0")}`, signal, async () => {
+    peak = Math.max(peak, ++running);
+    if (running === MAX_ACTIVE_SAMPLES) full.resolve();
+    await release.promise;
+    running--;
+  }));
+  await full.promise;
+  const cutoff = new AbortController();
+  const deferred = budget.run(`k8s:${"f".repeat(64)}`, signal, () => assert.fail("cancelled slot waiter ran"), { startSignal: cutoff.signal });
+  cutoff.abort();
+  assert.equal(await deferred, undefined);
+  release.resolve();
+  await Promise.all(checks);
+  assert.equal(peak, 10);
+  assert.equal(running, 0);
+});
 
 test("79 fixed targets, duplicate inputs, concurrent fleets, cooldown and reversion in the final pass", async (t) => {
   const first = await fakeApi();
@@ -96,7 +165,8 @@ test("79 fixed targets, duplicate inputs, concurrent fleets, cooldown and revers
   const early = order[0];
   await read(big);
   assert.equal(JSON.parse(big.cache[`t${early}`]).sweep, oldSweep, "oldest eligible evidence is refreshed first");
-  const regressing = big.fleet.targets[order[8]];
+  const regressingIndex = order.find((index) => JSON.parse(big.cache[`t${index}`]).sweep !== oldSweep);
+  const regressing = big.fleet.targets[regressingIndex];
   const member = (a.get(regressing.deployment) ?? b.get(regressing.deployment));
   const before = structuredClone(member.current);
   member.current.metadata.generation++;
@@ -107,7 +177,7 @@ test("79 fixed targets, duplicate inputs, concurrent fleets, cooldown and revers
     assert.equal(result.terminal, undefined, "a fleet pass may not finish with a reverting member");
   }
   assert.notEqual(big.cache.sweep, oldSweep);
-  assert.equal(JSON.parse(big.cache[`t${order[8]}`]).state, "superseded");
+  assert.equal(JSON.parse(big.cache[`t${regressingIndex}`]).state, "superseded");
 
   member.current = before;
   let result;
@@ -170,7 +240,12 @@ test("throttling during optional Pod diagnosis also cools down the origin", asyn
   rolling.current.status.availableReplicas = 1;
   const respond = api.respond;
   api.respond = (call) => call.path.endsWith("/pods") ? { status: 429, headers: { "retry-after": "60" } } : respond(call);
-  const { fleet, url } = await enroll(api, [...members.values()].map(({ target }) => target));
+  for (const member of members.values()) setTemplate(member);
+  const path = join(api.dir, "template-fleet.json");
+  await writeFile(path, JSON.stringify([...members.values()].map(({ target: { kubeconfig, context, namespace, deployment } }) =>
+    ({ kubeconfig, context, namespace, deployment }))), { mode: 0o600 });
+  const url = await registerFleet(api.state, path, undefined, undefined, conditions);
+  const fleet = await loadFleet(api.state, fleetId(url));
   api.calls.length = 0;
   const now = Date.now();
   const result = await readFleet(fleet, { startedAt: now, now, deadline: now + 20_000 }, endpointBudget(api.state), signal, url);
@@ -227,7 +302,7 @@ test("a busy first origin cannot spend the admission window of an independent ta
   try {
     const now = Date.now();
     const result = await readFleet(fleet, { startedAt: now, now, deadline: now + 10_750 }, budget, signal, url);
-    assert.equal(result.calls, 4);
+    assert.equal(result.calls, 1);
     assert.equal(result.cache.t0, undefined, "admission deferral does not record an attempted sample");
     assert.equal(JSON.parse(result.cache.t1).state, "verifying");
     assert.equal(result.terminal, undefined);
@@ -275,7 +350,7 @@ test("ordinary collection favors expiring evidence and gives long-waiting member
   const now = Date.now();
   const startedAt = now - FRESHNESS_MS;
   const budget = endpointBudget(api.state);
-  const cache = { startedAt: String(startedAt) };
+  const cache = { startedAt: String(startedAt), evidence: "deployment-v1" };
   const set = (index, attemptedAgo, observedAgo) => {
     cache[`t${index}`] = JSON.stringify({ state: "progressing", attemptedAt: now - attemptedAgo, observedAt: now - observedAgo });
   };
@@ -283,13 +358,13 @@ test("ordinary collection favors expiring evidence and gives long-waiting member
   set(1, 10_000, FRESHNESS_MS - 1000);
   set(2, 20_000, 20_000);
   set(3, 10_000, 10_000);
-  const read = () => readFleet(fleet, { cache, startedAt, now, deadline: Date.now() + 20_000, callAllowance: 4 }, budget, signal, url);
+  const read = () => readFleet(fleet, { cache, startedAt, now, deadline: Date.now() + 20_000, callAllowance: 1 }, budget, signal, url);
   const urgent = await read();
-  assert.equal(urgent.calls, 4);
+  assert.equal(urgent.calls, 1);
   assert.equal(JSON.parse(urgent.cache.t1).state, "verifying");
   set(0, FRESHNESS_MS / 2 + 1000, 60_000);
   const fairness = await read();
-  assert.equal(fairness.calls, 4);
+  assert.equal(fairness.calls, 1);
   assert.equal(JSON.parse(fairness.cache.t0).state, "verifying");
 });
 
@@ -366,12 +441,12 @@ test("an incomplete final sample loses confirmation and recovery requires consec
   }
   const entry = () => JSON.parse(cache.t0);
   const respond = api.respond;
-  api.respond = (call) => call.path.endsWith("/pods") ? { body: api.list("PodList", member.pods, "more") } : respond(call);
-  const partial = await read();
-  assertCounts(partial, 1, [0, 0, 0, 0, 0, 1]);
-  assert.equal(entry().outcome, "partial");
+  api.respond = () => ({ status: 503 });
+  const failed = await read();
+  assertCounts(failed, 1, [0, 0, 0, 0, 0, 1]);
+  assert.equal(entry().outcome, "failed");
   assert.equal(entry().observedAt, undefined);
-  assert.match(partial.status.detail, /retry in .*; no complete sample/);
+  assert.match(failed.status.detail, /retry in .*; no complete sample/);
 
   api.respond = respond;
   assertCounts(await read(), 1, [0, 1, 0, 0, 0, 0]);
@@ -383,10 +458,10 @@ test("an incomplete final sample loses confirmation and recovery requires consec
   assert.equal((await read()).terminal, "verified", "the complete fleet sweep nominates terminal verification");
 
   const lastComplete = entry().observedAt;
-  api.respond = (call) => call.path.endsWith("/pods") ? undefined : respond(call);
+  api.respond = () => undefined;
   const timedOut = await read({ final: true });
   assertCounts(timedOut, 1, [0, 0, 0, 0, 0, 1]);
-  assert.equal(timedOut.calls, 3, "the final Deployment read never followed the timed-out Pod list");
+  assert.equal(timedOut.calls, 1, "the final check only reads the Deployment");
   assert.equal(timedOut.terminal, undefined);
   assert.equal(timedOut.terminalEvent, undefined);
   assert.equal(cache.sweep, undefined);
@@ -436,7 +511,7 @@ test("a nominated target sits out collection until it ages, but not the complete
   assert.equal((await read()).terminal, undefined);
   assert.ok(cache.sweep);
   const swept = await read();
-  assert.equal(swept.calls, 8);
+  assert.equal(swept.calls, 2);
   assert.equal(swept.terminal, "verified");
   assert.equal(swept.terminalEvent, undefined);
 });

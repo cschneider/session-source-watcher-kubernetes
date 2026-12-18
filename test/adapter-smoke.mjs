@@ -269,9 +269,9 @@ try {
   const messageCounts = adapters.map((adapter) => adapter.messages().length);
   const advance = async () => { clock.advance(10_000); await collect(); };
   await advance();
-  for (const adapter of adapters) assert.match(await adapter.tool("list", {}), /0\/5 verified · 3 ready, awaiting confirmation · 0 updating · 0 not applied yet · 0 stuck · 2 observing/);
+  for (const adapter of adapters) assert.match(await adapter.tool("list", {}), /Deployment-level · 0\/5 verified · 5 ready · 0 updating · 0 waiting · 0 stuck · 0 observing/);
   assert.deepEqual(adapters.map((adapter) => adapter.messages().length), messageCounts, "fleet progress is quiet");
-  for (let i = 0; i < 5; i++) await advance();
+  for (let i = 0; i < 2; i++) await advance();
   assert.deepEqual(await states(), ["active", "active"], "fleet is still active after the batched verification pass nominates success");
   for (const adapter of adapters) assert.match(await adapter.tool("list", {}), /5\/5 verified/);
 
@@ -294,7 +294,7 @@ try {
   await collect();
   assert.deepEqual(await states(), ["active", "active"], "a final read after daemon restart rejects a reverted Deployment");
   for (const adapter of adapters) {
-    assert.match(await adapter.tool("list", {}), /4\/5 verified · 0 ready, awaiting confirmation · 0 updating · 0 not applied yet · 1 stuck · 0 observing/);
+    assert.match(await adapter.tool("list", {}), /Deployment-level · 4\/5 verified · 0 ready · 0 updating · 0 waiting · 1 stuck · 0 observing/);
     assert.match(adapter.messages().join("\n"), /Fleet target blocked.*newer Deployment generation/s, adapter.name);
     assert.equal(adapter.messages().filter((text) => /Fleet verified/.test(text)).length, 0);
   }
@@ -305,7 +305,7 @@ try {
   await Promise.all(adapters.map((adapter) => adapter.reload()));
   await Promise.all(adapters.map((adapter) => adapter.tool("list", {})));
   await advance();
-  for (const adapter of adapters) assert.equal(adapter.messages().filter((text) => /Fleet verified/.test(text)).length, 1);
+  for (const adapter of adapters) assert.equal(adapter.messages().filter((text) => /Fleet verified \(Deployment-level\)/.test(text)).length, 1);
 
   const expiry = await registerFleet("--timeout-s", "90");
   assert.match(await ssw("plugin", "run", "kubernetes", "fleet-targets", expiry), /#1 test: apps-0\/web-000/);
