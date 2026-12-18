@@ -13,6 +13,17 @@ import { conditions, setTemplate } from "./template-fixture.mjs";
 
 const signal = new AbortController().signal;
 
+function assertCounts(result, total, expected) {
+  const { progress, summary } = result.status;
+  const counts = progress.segments.map(({ count }) => count);
+  const [verified, ready, updating, waiting, stuck, observing] = counts;
+  assert.equal(progress.total, total);
+  assert.equal(progress.done, verified);
+  assert.equal(counts.reduce((sum, count) => sum + count, 0), total);
+  assert.equal(summary, `${verified}/${total} verified · ${ready} ready, awaiting confirmation · ${updating} updating · ${waiting} not applied yet · ${stuck} stuck · ${observing} observing`);
+  if (expected) assert.deepEqual(counts, expected);
+}
+
 async function enroll(api, targets, timeout) {
   const file = join(api.dir, "fleet.json");
   await writeFile(file, JSON.stringify(targets), { mode: 0o600 });
@@ -45,9 +56,7 @@ test("79 fixed targets, duplicate inputs, concurrent fleets, cooldown and revers
       callAllowance: allowance }, budget, signal, watch.url);
     watch.cache = result.cache;
     assert.ok(result.calls <= allowance);
-    const counts = result.status.summary.match(/^(\d+)\/(\d+) verified · (\d+) updating · (\d+) not applied yet · (\d+) stuck$/).slice(1).map(Number);
-    assert.equal(counts[1], watch.fleet.targets.length);
-    assert.equal(counts[0] + counts[2] + counts[3] + counts[4], counts[1]);
+    assertCounts(result, watch.fleet.targets.length);
     return result;
   };
   for (const member of a.values()) member.error = { status: 429, headers: { "retry-after": "60" }, body: {}, delay: 80 };
@@ -152,6 +161,33 @@ test("endpoint quotas are shared fairly, remain charged on restart, and do not l
   await read(afterThrottle, endpoint, "b2");
 });
 
+test("an origin queue cutoff defers a waiting sample without interrupting active work", async (t) => {
+  const api = await fakeApi();
+  t.after(api.close);
+  const budget = endpointBudget(api.state);
+  const key = "k8s:" + "a".repeat(64);
+  const started = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const active = budget.run(key, signal, async (charge) => {
+    started.resolve();
+    await release.promise;
+    await charge();
+    return "complete";
+  });
+  await started.promise;
+  const admission = new AbortController();
+  const deferred = budget.run(key, signal, () => assert.fail("deferred work must not start"), { startSignal: admission.signal });
+  let nextStarted = false;
+  const next = budget.run(key, signal, () => { nextStarted = true; });
+  admission.abort();
+  assert.equal(await deferred, undefined);
+  assert.equal(nextStarted, false, "deferral does not let the next sample bypass the active one");
+  release.resolve();
+  assert.equal(await active, "complete");
+  await next;
+  assert.equal(nextStarted, true);
+});
+
 test("stale and unreadable targets remain in the denominator; expiry lists the unfinished targets", async (t) => {
   const api = await fakeApi();
   t.after(() => api.close());
@@ -171,18 +207,26 @@ test("stale and unreadable targets remain in the denominator; expiry lists the u
   await read();
   now = Math.max(JSON.parse(watch.cache.t0).changedAt, JSON.parse(watch.cache.t1).changedAt) + 20 * 60_000;
   const stalled = await read();
-  assert.match(stalled.status.summary, /0\/2 verified · 1 updating · 1 not applied yet · 0 stuck/);
+  assertCounts(stalled, 2, [0, 1, 0, 1, 0, 0]);
   assert.equal(stalled.units.fleet.items.filter(({ summary }) => summary.what === "Fleet target stalled").length, 1);
   now += 10_000;
   failing.error = { status: 403, body: {} };
-  const blocked = await read();
-  assert.match(blocked.status.summary, /1\/2 verified · 0 updating · 0 not applied yet · 1 stuck/);
-  assert.match(blocked.units.fleet.items[0].summary.quote, /RBAC denied/);
+  const unreadable = await read();
+  assertCounts(unreadable, 2, [1, 0, 0, 0, 0, 1]);
+  assert.equal(unreadable.units.fleet.items[0].summary.what, "Fleet observation incomplete");
+  assert.match(unreadable.units.fleet.items[0].summary.quote, /RBAC denied.*retry pending; last complete sample/);
   now += 10_000;
-  assert.equal((await read()).units.fleet.items.length, 0, "a persistent blocker is not repeated");
+  assert.equal((await read()).units.fleet.items.length, 0, "a persistent read failure is not repeated");
+  now += 10_000;
+  failing.error = undefined;
+  failing.current.status.conditions = [{ type: "Progressing", reason: "ProgressDeadlineExceeded" }];
+  const blocked = await read();
+  assertCounts(blocked, 2, [1, 0, 0, 0, 1, 0]);
+  assert.equal(blocked.units.fleet.items[0].summary.what, "Fleet target blocked");
+  assert.match(blocked.units.fleet.items[0].summary.quote, /exceeded its progress deadline/);
   now += FRESHNESS_MS + 1000;
   const stale = await read(false, 0);
-  assert.match(stale.status.summary, /0\/2 verified · 0 updating · 0 not applied yet · 2 stuck/);
+  assertCounts(stale, 2, [0, 0, 0, 0, 0, 2]);
   assert.equal(stale.terminal, undefined);
   now = startedAt + 3_600_000;
   const nominated = await read();
@@ -191,6 +235,62 @@ test("stale and unreadable targets remain in the denominator; expiry lists the u
   const expired = await read(true);
   assert.equal(expired.terminal, "fleet-expired");
   assert.match(expired.terminalEvent.summary.quote, /Still unverified \(fleet target numbers\): 1–2/);
+});
+
+test("an incomplete final sample loses confirmation and recovery requires consecutive matching samples", async (t) => {
+  const api = await fakeApi();
+  t.after(api.close);
+  const [member] = fleetMembers(api, 1).values();
+  const { fleet, url } = await enroll(api, [member.target]);
+  const startedAt = Date.now();
+  let now = startedAt;
+  let cache = {};
+  const budget = endpointBudget(api.state);
+  async function read({ final = false, windowMs = 20_000 } = {}) {
+    now += 60_000;
+    const result = await readFleet(fleet, { cache, startedAt, now, final, deadline: Date.now() + windowMs }, budget, signal, url);
+    cache = result.cache;
+    return result;
+  }
+  const entry = () => JSON.parse(cache.t0);
+  const respond = api.respond;
+  api.respond = (call) => call.path.endsWith("/pods") ? { body: api.list("PodList", member.pods, "more") } : respond(call);
+  const partial = await read();
+  assertCounts(partial, 1, [0, 0, 0, 0, 0, 1]);
+  assert.equal(entry().outcome, "partial");
+  assert.equal(entry().observedAt, undefined);
+  assert.match(partial.status.detail, /retry pending; no complete sample/);
+
+  api.respond = respond;
+  assertCounts(await read(), 1, [0, 1, 0, 0, 0, 0]);
+  const sample = entry();
+  const deferred = await read({ windowMs: 8_500 });
+  assert.equal(deferred.calls, 0);
+  assert.deepEqual(entry(), sample, "deferral does not count as a failed or fresh sample");
+  assert.equal((await read()).terminal, undefined, "two matching samples only start the fleet sweep");
+  assert.equal((await read()).terminal, "verified", "the complete fleet sweep nominates terminal verification");
+
+  const lastComplete = entry().observedAt;
+  api.respond = (call) => call.path.endsWith("/pods") ? undefined : respond(call);
+  const timedOut = await read({ final: true });
+  assertCounts(timedOut, 1, [0, 0, 0, 0, 0, 1]);
+  assert.equal(timedOut.calls, 3, "the final Deployment read never followed the timed-out Pod list");
+  assert.equal(timedOut.terminal, undefined);
+  assert.equal(timedOut.terminalEvent, undefined);
+  assert.equal(cache.sweep, undefined);
+  assert.equal(entry().observedAt, lastComplete);
+  assert.equal(entry().rollout.sample, undefined);
+  assert.match(timedOut.units.fleet.items[0].summary.quote, /deadline reached.*retry pending; last complete sample 1 min ago/);
+
+  api.respond = respond;
+  const recovered = await read();
+  assertCounts(recovered, 1, [0, 1, 0, 0, 0, 0]);
+  assert.equal(cache.sweep, undefined, "one good sample after a timeout cannot re-use the old streak");
+  assert.equal((await read()).terminal, undefined);
+  assert.equal((await read()).terminal, "verified");
+  const confirmed = await read({ final: true });
+  assert.equal(confirmed.terminal, "verified");
+  assert.match(confirmed.terminalEvent.summary.detail, /1\/1 verified/);
 });
 
 test("one template fleet tracks independently converging namespaces on the same origin", async (t) => {
@@ -214,7 +314,7 @@ test("one template fleet tracks independently converging namespaces on the same 
   let cache = {};
   const budget = endpointBudget(api.state);
   const read = async (final = false) => {
-    const result = await readFleet(fleet, { cache, startedAt, now, final, deadline: Date.now() + 5000 }, budget, signal, url);
+    const result = await readFleet(fleet, { cache, startedAt, now, final, deadline: Date.now() + 20_000 }, budget, signal, url);
     now += 10_000;
     cache = result.cache;
     return result;
@@ -222,7 +322,7 @@ test("one template fleet tracks independently converging namespaces on the same 
   for (let round = 0; round < 4; round++) assert.equal((await read()).terminal, undefined);
   const rollout = await read();
   assert.equal(rollout.status.label, "Rolling out");
-  assert.match(rollout.status.summary, /1\/3 verified · 1 updating · 1 not applied yet · 0 stuck/);
+  assertCounts(rollout, 3, [1, 0, 1, 1, 0, 0]);
   const incomplete = await read(true);
   assert.equal(incomplete.terminalEvent, undefined);
 
@@ -254,6 +354,6 @@ test("fleet targets can require a minimum generation, and a fleet can be named",
     endpointBudget(api.state, { now: () => now }), signal, url);
   assert.match(result.status.title, /· Stage test$/);
   assert.equal(result.status.label, "Not applied yet");
-  assert.match(result.status.summary, /0\/1 verified · 0 updating · 1 not applied yet · 0 stuck/);
+  assertCounts(result, 1, [0, 0, 0, 1, 0, 0]);
   await assert.rejects(registerFleet(api.state, file, api.target.image, undefined, undefined, "x".repeat(61)), /fleet name/);
 });

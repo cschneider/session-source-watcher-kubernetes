@@ -352,6 +352,7 @@ test("exact image evidence is consecutive, sweep-fenced and independent of the p
     const result = await sample({ cache: second.cache, final: true });
     assert.equal(result.calls, 4);
     assert.equal(result.status.state, state);
+    assert.equal(result.units.deployment.outcome, state === "blocked-stale" ? "partial" : "full");
     assert.equal(result.terminal, undefined);
   });
 

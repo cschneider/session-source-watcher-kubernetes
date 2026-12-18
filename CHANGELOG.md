@@ -1,5 +1,10 @@
 # Release notes
 
+## Unreleased
+
+- Fleet counts distinguish ready targets awaiting confirmation, workloads still updating, confirmed blockers, and incomplete or stale observations. Observation problems show retry state and evidence age.
+- Give a fleet sample up to nine seconds after acquiring its API origin's slot, and defer late samples that cannot receive the full budget. Per-command and per-origin limits and final verification still apply.
+
 ## 1.4.0
 
 **Minimum compatible Session Source Watcher: 0.6.15.** Titles and progress bars need 0.6.18 or later.
