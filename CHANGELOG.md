@@ -1,5 +1,10 @@
 # Release notes
 
+## 1.4.2
+
+- Let two polling reads run concurrently. Fleet batches take available API origins first and back off incomplete targets without pausing unrelated targets. Per-read and per-origin call limits are unchanged.
+- Set aside fresh, provisionally ready targets during ordinary collection and prioritize missing or aging evidence. Fleet success still requires consecutive samples, a complete fresh confirmation sweep and a terminal reread of the oldest evidence.
+
 ## 1.4.1
 
 - Fleet counts distinguish ready targets awaiting confirmation, workloads still updating, confirmed blockers, and incomplete or stale observations. Observation problems show retry state and evidence age.

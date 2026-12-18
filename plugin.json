@@ -1,9 +1,9 @@
 {
   "protocol": 1,
   "name": "kubernetes",
-  "version": "1.4.1",
+  "version": "1.4.2",
   "command": ["node", "main.mjs"],
-  "concurrency": 2,
+  "concurrency": 3,
   "budget": { "callsPerHour": 6000, "callsPerRead": 12 },
   "sources": [
     {
