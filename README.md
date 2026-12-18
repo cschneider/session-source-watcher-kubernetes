@@ -124,6 +124,7 @@ Run the throughput fixture against a built watcher to exercise the collector's o
 ```sh
 SSW_CLI=/path/to/watcher/dist/cli/main.js node test/fleet-throughput.mjs healthy
 SSW_CLI=/path/to/watcher/dist/cli/main.js node test/fleet-throughput.mjs disrupted
+SSW_CLI=/path/to/watcher/dist/cli/main.js node test/fleet-throughput.mjs shared
 ```
 
 Set `SSW_PLUGIN_DIR` to compare a different plugin checkout, or pass a second argument in seconds to stop the measurement early. The v1.4.1 healthy baseline completed in 20m 03s and 20m 31s against watcher v0.6.37. The second fleet waited 25.5 seconds for its first API call; both fleets had a 24-second p95 polling gap despite the 10-second delay configured after each read. The collector waited for both due reads, and the plugin host admitted them serially to preserve its foreground slot. In the first three minutes of the disrupted baseline, each faulted target was attempted once and only 38 and 30 targets had complete samples.
@@ -132,7 +133,11 @@ With two polling slots, both healthy fleets made their first API call within 0.1
 
 In the disrupted run, the throttled target was first retried at 6m 33s, after both the 60-second `Retry-After` and the fixture's failure interval. Its fleet verified at 20m 17s with its oldest evidence just over six minutes old. The second fleet observed every reachable target, made 14 attempts on its unresponsive target, and expired without reporting verification. The retry windows are earliest eligible times; admission and other targets can delay the next attempt. The busiest origin used 576 calls, and all 1,926 calls were accounted for by the watcher.
 
-These are synthetic delays. Real authentication, API discovery, large responses and host scheduling can reduce throughput. A healthy 80-target image fleet needs 241 workload GETs: two matching samples and one sweep per target, plus the final oldest-evidence GET. Two 80-target fleets entirely on one origin would need 482 GETs without retries or competing watches. Repeated rollouts and other watches on that origin share the same 600-call budget. If the fleet cannot finish a fresh sweep, it remains unverified.
+With Deployment-level sampling, the shared-origin fixture (35 ms injected per command) verified both 80-target fleets in 4m 40s, with evidence at most 88 seconds old. Each fleet used 241 GETs: two matching samples and one sweep per target, plus the final oldest-evidence GET. The origin served 482 of its 600 hourly calls, with one active request at a time. Each fleet took 25 reads and had a 12-second p95 polling gap; the 10-second post-read delay, one-second collector tick and serial origin work drove elapsed time. The quota did not constrain this run; it leaves 118 calls for other activity or retries. Repeated rollouts and other watches share that headroom.
+
+The distributed healthy fixture verified in 4m 53s and 4m 59s, with the oldest confirmation 93 seconds old. Both fleets still used 241 GETs each and took 25 reads. Peak concurrency was five, limited by which independent origins had work at the same time, and the busiest origin used 144 calls. The p95 poll gap was 16 seconds; slow-origin work can delay the next collector tick even while other origins are checked in parallel.
+
+These are synthetic delays. Real authentication, API discovery, large responses and host scheduling can reduce throughput. If a fleet cannot finish a fresh sweep, it remains unverified.
 
 ## Test against fixtures
 
