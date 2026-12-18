@@ -291,6 +291,7 @@ try {
   await startDaemon();
   await Promise.all(adapters.map((adapter) => adapter.reload()));
   await Promise.all(adapters.map((adapter) => adapter.tool("list", {})));
+  clock.advance(10_000); // The restarted collector reads after all sweep samples finished.
   await collect();
   assert.deepEqual(await states(), ["active", "active"], "a final read after daemon restart rejects a reverted Deployment");
   for (const adapter of adapters) {
