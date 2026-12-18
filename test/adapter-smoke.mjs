@@ -315,7 +315,7 @@ try {
   assert.deepEqual(await states(), ["completed", "completed", "completed"]);
   const expiryMessages = adapters[0].messages().filter((text) => /Fleet expired/.test(text));
   assert.equal(expiryMessages.length, 1, adapters[0].messages().join("\n"));
-  assert.match(expiryMessages[0], /Still unverified \(fleet target numbers\): 1\./);
+  assert.match(expiryMessages[0], /Still unverified \(fleet target numbers\): 1–5\. Ready, awaiting confirmation: 2–5\./);
   console.log("Fleet smoke passed: fixed denominator, quiet progress, restart and rejected final sample, one success each, and a distinct expiry summary.");
 
   let signedIn = true;
