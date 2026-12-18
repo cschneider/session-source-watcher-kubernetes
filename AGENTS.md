@@ -21,17 +21,18 @@ verification predicate and limits; this file says how to apply it.
    `minGeneration` or `--template-conditions` instead.
 4. **Check sign-in first.** Run one `kubectl --context <ctx> -n <ns> get deployment/<name>` and
    confirm it returns without a login prompt. The plugin's reads cannot answer a prompt; an expired
-   login shows as a blocked watch until the user signs in again in a terminal.
+   login prevents observation until the user signs in again in a terminal.
 5. **Keep target files private.** Write fleet target lists with mode `0600` under the session's
    private storage, not in a repository.
 6. **Report what the watch says.** `Verified` needs a final sweep; until then report the current
-   stage (not applied yet, updating, stuck, unreachable), not success. `ssw plugin run kubernetes
+   stage (not applied yet, updating, ready awaiting confirmation, stuck, or observing), not success. `ssw plugin run kubernetes
    fleet-targets <k8s-fleet URL>` maps fleet target numbers in a status back to the target list.
 7. **Register again** after the Deployment is replaced, the API origin changes or `kubectl` moves.
    Identical registrations return the same URL, so re-running is safe.
 
-The plugin only reads: one Deployment GET plus label-selected ReplicaSet and Pod lists per
-target. It never changes a cluster; remediation is outside its scope.
+The plugin only reads: a complete readiness sample reads the Deployment, label-selected
+ReplicaSets and Pods, then the Deployment again. It never changes a cluster; remediation is
+outside its scope.
 
 ## Changing the plugin
 

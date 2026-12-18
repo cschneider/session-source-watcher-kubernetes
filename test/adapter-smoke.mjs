@@ -269,7 +269,7 @@ try {
   const messageCounts = adapters.map((adapter) => adapter.messages().length);
   const advance = async () => { clock.advance(10_000); await collect(); };
   await advance();
-  for (const adapter of adapters) assert.match(await adapter.tool("list", {}), /0\/5 verified · 3 updating · 2 not applied yet/);
+  for (const adapter of adapters) assert.match(await adapter.tool("list", {}), /0\/5 verified · 3 ready, awaiting confirmation · 0 updating · 0 not applied yet · 0 stuck · 2 observing/);
   assert.deepEqual(adapters.map((adapter) => adapter.messages().length), messageCounts, "fleet progress is quiet");
   for (let i = 0; i < 5; i++) await advance();
   assert.deepEqual(await states(), ["active", "active"], "fleet is still active after the batched verification pass nominates success");
@@ -294,7 +294,7 @@ try {
   await collect();
   assert.deepEqual(await states(), ["active", "active"], "a final read after daemon restart rejects a reverted Deployment");
   for (const adapter of adapters) {
-    assert.match(await adapter.tool("list", {}), /4\/5 verified · 0 updating · 0 not applied yet · 1 stuck/);
+    assert.match(await adapter.tool("list", {}), /4\/5 verified · 0 ready, awaiting confirmation · 0 updating · 0 not applied yet · 1 stuck · 0 observing/);
     assert.match(adapter.messages().join("\n"), /Fleet target blocked.*newer Deployment generation/s, adapter.name);
     assert.equal(adapter.messages().filter((text) => /Fleet verified/.test(text)).length, 0);
   }
