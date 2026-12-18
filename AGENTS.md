@@ -30,9 +30,9 @@ verification predicate and limits; this file says how to apply it.
 7. **Register again** after the Deployment is replaced, the API origin changes or `kubectl` moves.
    Identical registrations return the same URL, so re-running is safe.
 
-The plugin only reads: a complete readiness sample reads the Deployment, label-selected
-ReplicaSets and Pods, then the Deployment again. It never changes a cluster; remediation is
-outside its scope.
+The plugin only reads. An image fleet sample reads the Deployment once for controller-reported
+convergence. Standalone watches and template fleets confirm Pod readiness with label-selected
+ReplicaSets and Pods bracketed by Deployment reads. The plugin never changes a cluster.
 
 ## Changing the plugin
 
