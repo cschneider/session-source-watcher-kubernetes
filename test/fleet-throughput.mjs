@@ -20,7 +20,8 @@ const source = process.env.SSW_PLUGIN_DIR ?? fileURLToPath(new URL("../", import
 
 const scenario = process.argv[2] ?? "healthy";
 assert.ok(["healthy", "disrupted"].includes(scenario));
-const horizonMs = process.argv[3] === undefined ? 1_850_000 : Number(process.argv[3]) * 1000;
+const fullHorizonMs = 1_850_000;
+const horizonMs = process.argv[3] === undefined ? fullHorizonMs : Number(process.argv[3]) * 1000;
 assert.ok(Number.isSafeInteger(horizonMs) && horizonMs > 0);
 const fixtures = [];
 let daemon;
@@ -61,7 +62,9 @@ await import("./main.mjs");\n`);
     const routes = new Map();
     for (const fleet of [0, 1]) {
       const count = sharedTargets[origin] ?? Number(fleet === origin - sharedTargets.length);
-      const offset = sharedTargets.slice(0, origin).reduce((a, b) => a + b, 0);
+      // Put the disrupted member first so the fault is exercised before recovery.
+      const offset = scenario === "disrupted" && origin >= sharedTargets.length ? 0
+        : sharedTargets.slice(0, origin).reduce((a, b) => a + b, scenario === "disrupted" ? 1 : 0);
       const members = fleetMembers(api, count, 100 * fleet + offset);
       // fleetMembers creates an origin's responder each time; keep both ranges.
       const respond = api.respond;
@@ -166,6 +169,21 @@ await import("./main.mjs");\n`);
     callsByOrigin: fixtures.map(({ calls }) => calls.length), peakByOrigin: fixtures.map(({ peakRequests }) => peakRequests),
     budgets, retries,
   }, null, 2));
+  if (!process.env.SSW_PLUGIN_DIR && horizonMs === fullHorizonMs) {
+    const outcome = (fleet) => outcomes.get(rows().find(({ source_url }) => source_url === urls[fleet]).id);
+    assert.equal(outcome(0)?.terminal, "verified");
+    assert.ok(outcome(0).elapsedMs < 1_800_000 && outcome(0).oldestMs < 1_800_000);
+    assert.equal(outcome(1)?.terminal, scenario === "healthy" ? "verified" : "fleet-expired");
+    assert.equal(outcome(1).complete, scenario === "healthy" ? 80 : 79);
+    assert.ok(fixtures.every(({ peakRequests, calls }) => peakRequests === 1 && calls.length <= 600));
+    assert.equal(peakRequests, 2);
+    assert.ok(budgets.every(({ reserved, used }) => reserved === 0 && used <= manifest.budget.callsPerHour));
+    assert.equal(fixtures.reduce((sum, { calls }) => sum + calls.length, 0), budgets.reduce((sum, { used }) => sum + used, 0));
+    if (scenario === "disrupted") {
+      assert.ok(retries[0][1] - retries[0][0] >= 60_000, "honor Retry-After");
+      assert.ok(retries[1].length > 1 && retries[1].length < 30, "retry the unreachable member with backoff");
+    }
+  }
 } finally {
   connection?.close();
   await daemon?.stop();

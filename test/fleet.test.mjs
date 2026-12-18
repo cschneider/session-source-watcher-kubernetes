@@ -320,9 +320,16 @@ test("stale and unreadable targets remain in the denominator; expiry lists the u
   assertCounts(unreadable, 2, [0, 1, 0, 0, 0, 1]);
   assert.equal(unreadable.units.fleet.items[0].summary.what, "Fleet observation incomplete");
   assert.match(unreadable.units.fleet.items[0].summary.quote, /RBAC denied.*retry in .*; last complete sample/);
-  now += 10_000;
+  const firstRetry = JSON.parse(watch.cache.t1).retryAt;
+  const afterFailure = api.calls.length;
+  now = firstRetry - 5000;
+  assert.equal((await read()).calls, 0, "the failure is not retried before its backoff");
+  assert.equal(api.calls.length, afterFailure);
+  now = firstRetry + 500;
   assert.equal((await read()).units.fleet.items.length, 0, "a persistent read failure is not repeated");
-  now += 21_000;
+  const retried = JSON.parse(watch.cache.t1);
+  assert.equal(retried.retryAt - retried.attemptedAt, 20_000);
+  now = retried.retryAt + 500;
   failing.error = undefined;
   failing.current.status.conditions = [{ type: "Progressing", reason: "ProgressDeadlineExceeded" }];
   const blocked = await read();
