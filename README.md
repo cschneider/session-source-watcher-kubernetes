@@ -124,6 +124,12 @@ SSW_CLI=/path/to/watcher/dist/cli/main.js node test/fleet-throughput.mjs healthy
 SSW_CLI=/path/to/watcher/dist/cli/main.js node test/fleet-throughput.mjs disrupted
 ```
 
+Set `SSW_PLUGIN_DIR` to compare a different plugin checkout, or pass a second argument in seconds to stop the measurement early. The v1.4.1 healthy baseline completed in 20m 03s and 20m 31s against watcher v0.6.37. The second fleet waited 25.5 seconds for its first API call; both fleets had a 24-second p95 polling gap despite the 10-second delay configured after each read. The collector waited for both due reads, and the plugin host admitted them serially to preserve its foreground slot. In the first three minutes of the disrupted baseline, each faulted target was attempted once and only 38 and 30 targets had complete samples.
+
+With two polling slots, both healthy fleets made their first API call within 0.14 seconds and verified after 20m 27s and 20m 05s. The oldest evidence at completion was 6m 23s and 6m 15s, respectively. Total completion time was similar to the baseline: the slow shared origin still serialized its samples and the collector still waited for due reads to finish. Median polling gaps were 12 seconds and p95 gaps were 24 and 28 seconds. Peak concurrency was two requests overall and one per origin; the busiest origin used 588 of its 600 calls. The watcher charged 968 and 972 calls, with no outstanding reservations.
+
+In the disrupted run, the throttled target was first retried at 6m 33s, after both the 60-second `Retry-After` and the fixture's failure interval. Its fleet verified at 20m 17s with its oldest evidence just over six minutes old. The second fleet observed every reachable target, made 14 attempts on its unresponsive target, and expired without reporting verification. The retry windows are earliest eligible times; admission and other targets can delay the next attempt. The busiest origin used 576 calls, and all 1,926 calls were accounted for by the watcher.
+
 These are synthetic delays. Real authentication, API discovery, large responses and host scheduling can reduce throughput. One ready sample takes four workload commands. Two matching samples and a full sweep for an 80-target fleet take at least 960 commands, plus the terminal read. One origin's hourly budget buys at most 150 four-command samples before retries or other watches, so even fast requests can exhaust a shared origin's quota. If the fleet cannot finish a fresh sweep, it remains unverified.
 
 ## Test against fixtures
