@@ -1,6 +1,6 @@
 # Release notes
 
-## Unreleased
+## 1.4.1
 
 - Fleet counts distinguish ready targets awaiting confirmation, workloads still updating, confirmed blockers, and incomplete or stale observations. Observation problems show retry state and evidence age.
 - Give a fleet sample up to nine seconds after acquiring its API origin's slot, and defer late samples that cannot receive the full budget. Per-command and per-origin limits and final verification still apply.
