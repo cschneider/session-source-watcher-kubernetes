@@ -119,6 +119,8 @@ test("79 fixed targets, duplicate inputs, concurrent fleets, cooldown and revers
   assert.equal(result.terminalEvent, undefined);
   const denied = await read(big, true, 0);
   assert.equal(denied.terminalEvent, undefined, "cached success cannot replace reads in terminal RPC");
+  const renominated = await read(big);
+  assert.equal(renominated.terminal, "verified", "a normal read must nominate the fleet again after a denied final read");
   const confirmed = await read(big, true);
   assert.equal(confirmed.terminal, "verified");
   assert.match(confirmed.terminalEvent?.summary.detail ?? "", /79\/79 verified/);
