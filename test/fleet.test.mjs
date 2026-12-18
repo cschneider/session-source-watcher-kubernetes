@@ -52,9 +52,12 @@ test("79 fixed targets, duplicate inputs, concurrent fleets, cooldown and revers
   const startedAt = now;
   let budget = endpointBudget(first.state, { now: () => now });
   const read = async (watch, final = false, allowance = 12) => {
-    const result = await readFleet(watch.fleet, { cache: watch.cache, startedAt, now, final, deadline: Date.now() + 20_000,
+    // An immediate final RPC still starts after the preceding batch finishes.
+    const readAt = Math.max(now, watch.finishedAt ?? startedAt);
+    const result = await readFleet(watch.fleet, { cache: watch.cache, startedAt, now: readAt, final, deadline: Date.now() + 20_000,
       callAllowance: allowance }, budget, signal, watch.url);
     watch.cache = result.cache;
+    watch.finishedAt = Number(result.units.fleet.cursor);
     assert.ok(result.calls <= allowance);
     assertCounts(result, watch.fleet.targets.length);
     return result;
@@ -116,13 +119,9 @@ test("79 fixed targets, duplicate inputs, concurrent fleets, cooldown and revers
   assert.equal(result.terminalEvent, undefined);
   const denied = await read(big, true, 0);
   assert.equal(denied.terminalEvent, undefined, "cached success cannot replace reads in terminal RPC");
-  for (let round = 0; round < 4 && !result?.terminalEvent; round++) {
-    now += 10_000;
-    const candidate = await read(big);
-    if (candidate.terminal === "verified") result = await read(big, true);
-  }
-  assert.equal(result?.terminal, "verified");
-  assert.match(result.terminalEvent.summary.detail, /79\/79 verified/);
+  const confirmed = await read(big, true);
+  assert.equal(confirmed.terminal, "verified");
+  assert.match(confirmed.terminalEvent?.summary.detail ?? "", /79\/79 verified/);
   const index = big.fleet.targets.findIndex(({ deployment }) => deployment === regressing.deployment);
   assert.equal(JSON.parse(big.cache[`t${index}`]).state, "verified");
   for (const api of [first, second]) {
