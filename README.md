@@ -53,7 +53,7 @@ Register at most 100 distinct targets. Repeat entries for the same context, API 
 
 Enroll the returned `k8s-fleet://fleet/<id>` URL with `watch_add`. This creates **one** watch. The counts always sum to the fixed list size, for example `10/79 verified · 8 ready, awaiting confirmation · 4 updating · 55 not applied yet · 1 stuck · 1 observing`.
 
-- **Ready, awaiting confirmation** means a complete sample saw the requested rollout ready, with more matching evidence needed. **Verified** counts individually confirmed targets; the fleet finishes only after the checks below.
+- The progress bar counts targets that are ready or verified. **Ready, awaiting confirmation** means a complete sample saw the requested rollout ready, with more matching evidence needed. **Verified** counts individually confirmed targets. A full bar during **Confirming fleet** means all targets are ready; the watch finishes only after the checks below.
 - **Stuck** means a fresh sample showed a rollout blocker, such as a paused Deployment or an exceeded progress deadline. **Observing** covers targets awaiting their first read, read failures (including timeouts), incomplete samples, and stale evidence. The detail for observation problems shows retry status and the age of the last complete sample, if any.
 - The second line shows target details for blockers, observation problems, and workloads with no progress for 20 minutes; otherwise it shows elapsed time and, once three targets are verified, an estimate of time left. Progress is quiet in chat. New blockers, observation problems, and stalls are reported through the `state` category.
 
