@@ -1,0 +1,7 @@
+{
+  "name": "kubernetes",
+  "version": "1.5.1",
+  "tag": "v1.5.1",
+  "asset": "session-source-watcher-kubernetes-1.5.1.tgz",
+  "sha256": "24951037866cb005f19b3a4aa0b34d918af0f2e905743db1e89555891022af84"
+}
