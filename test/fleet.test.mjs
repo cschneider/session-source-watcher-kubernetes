@@ -18,7 +18,7 @@ function assertCounts(result, total, expected) {
   const counts = progress.segments.map(({ count }) => count);
   const [verified, ready, updating, waiting, stuck, observing] = counts;
   assert.equal(progress.total, total);
-  assert.equal(progress.done, verified);
+  assert.equal(progress.done, ready + verified);
   assert.equal(counts.reduce((sum, count) => sum + count, 0), total);
   assert.equal(summary, result.cache.evidence === "deployment-v1"
     ? `Deployment-level · ${verified}/${total} verified · ${ready} ready · ${updating} updating · ${waiting} waiting · ${stuck} stuck · ${observing} observing`
@@ -59,6 +59,9 @@ test("an image fleet reads only the Deployment, with strict convergence and fres
   assert.equal(JSON.parse((await read()).cache.t0).state, "waiting-for-image");
   member.current = original;
   const first = await read();
+  assertCounts(first, 1, [0, 1, 0, 0, 0, 0]);
+  assert.equal(first.status.label, "Confirming fleet");
+  assert.equal(first.terminal, undefined);
   const second = await read(first.cache);
   assert.ok(second.cache.sweep);
   const swept = await read(second.cache);

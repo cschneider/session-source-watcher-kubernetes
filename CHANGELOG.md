@@ -1,5 +1,10 @@
 # Release notes
 
+## 1.5.1
+
+- Fleet progress counts ready targets while they await confirmation, with separate segments for ready and verified targets.
+- The README illustrates single-Deployment and fleet rollout watches with example screenshots.
+
 ## 1.5.0
 
 - Image fleets verify Deployment convergence with one GET per sample and label the result Deployment-level. Standalone watches and template-condition fleets still verify Pod-level evidence. Active image fleets build a fresh evidence streak after upgrading.

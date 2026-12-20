@@ -4,6 +4,12 @@ An opt-in [protocol 1 source plugin](https://github.com/cschneider/session-sourc
 
 Agents using or changing this plugin: read [AGENTS.md](AGENTS.md) first.
 
+## Fleet rollout example
+
+![OpenChamber Watches panel: East fleet has 4 of 8 targets ready; West fleet has all 8 targets ready and is confirming the rollout.](docs/assets/fleet-rollout.png)
+
+*OpenChamber Watches panel with example data. The East fleet shows progress as targets become ready. The West fleet has a full bar and stays under **Confirming fleet** until final verification passes.*
+
 ## Install
 
 Requires Session Source Watcher **0.6.15 or later** (0.6.18 or later for watch titles, detail lines and progress bars), Node.js 22.13 or later, and `kubectl` on macOS or Linux.
@@ -53,7 +59,7 @@ Register at most 100 distinct targets. Repeat entries for the same context, API 
 
 Enroll the returned `k8s-fleet://fleet/<id>` URL with `watch_add`. This creates **one** watch. The counts always sum to the fixed list size, for example `10/79 verified · 8 ready, awaiting confirmation · 4 updating · 55 not applied yet · 1 stuck · 1 observing`.
 
-- **Ready, awaiting confirmation** means a complete sample saw the requested rollout ready, with more matching evidence needed. **Verified** counts individually confirmed targets; the fleet finishes only after the checks below.
+- The progress bar counts targets that are ready or verified. **Ready, awaiting confirmation** means a complete sample saw the requested rollout ready, with more matching evidence needed. **Verified** counts individually confirmed targets. A full bar during **Confirming fleet** means all targets are ready; the watch finishes only after the checks below.
 - **Stuck** means a fresh sample showed a rollout blocker, such as a paused Deployment or an exceeded progress deadline. **Observing** covers targets awaiting their first read, read failures (including timeouts), incomplete samples, and stale evidence. The detail for observation problems shows retry status and the age of the last complete sample, if any.
 - The second line shows target details for blockers, observation problems, and workloads with no progress for 20 minutes; otherwise it shows elapsed time and, once three targets are verified, an estimate of time left. Progress is quiet in chat. New blockers, observation problems, and stalls are reported through the `state` category.
 
@@ -91,6 +97,10 @@ Omit `--image` and `--container` for template watches. Omit `container` from eve
 The watch verifies separately that enough ready Pods come from the matching ReplicaSet once the Deployment meets the conditions. A template that already matched on the first observation still needs ready Pods and a final sweep. Completion reports whether the template was already matching (the count for fleets); matching state does not identify which change produced it.
 
 ## What the watch shows
+
+![OpenChamber Watches panel: the frontend Deployment is starting pods, with 2 of 3 new pods ready.](docs/assets/deployment-rollout.png)
+
+*Example single-Deployment rollout. The bar shows two of three new Pods ready.*
 
 A single watch is titled `<deployment> @ <context>`, with `<namespace> · <container> :<tag> · generation ≥N` below it. Its status names the stage and how long it has been in it:
 
