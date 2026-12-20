@@ -4,6 +4,12 @@ An opt-in [protocol 1 source plugin](https://github.com/cschneider/session-sourc
 
 Agents using or changing this plugin: read [AGENTS.md](AGENTS.md) first.
 
+## Fleet rollout example
+
+![OpenChamber Watches panel: East fleet has 4 of 8 targets ready; West fleet has all 8 targets ready and is confirming the rollout.](docs/assets/fleet-rollout.png)
+
+*OpenChamber Watches panel with example data. The East fleet shows progress as targets become ready. The West fleet has a full bar and stays under **Confirming fleet** until final verification passes.*
+
 ## Install
 
 Requires Session Source Watcher **0.6.15 or later** (0.6.18 or later for watch titles, detail lines and progress bars), Node.js 22.13 or later, and `kubectl` on macOS or Linux.
@@ -91,6 +97,10 @@ Omit `--image` and `--container` for template watches. Omit `container` from eve
 The watch verifies separately that enough ready Pods come from the matching ReplicaSet once the Deployment meets the conditions. A template that already matched on the first observation still needs ready Pods and a final sweep. Completion reports whether the template was already matching (the count for fleets); matching state does not identify which change produced it.
 
 ## What the watch shows
+
+![OpenChamber Watches panel: the frontend Deployment is starting pods, with 2 of 3 new pods ready.](docs/assets/deployment-rollout.png)
+
+*Example single-Deployment rollout. The bar shows two of three new Pods ready.*
 
 A single watch is titled `<deployment> @ <context>`, with `<namespace> · <container> :<tag> · generation ≥N` below it. Its status names the stage and how long it has been in it:
 
