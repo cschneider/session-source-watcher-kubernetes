@@ -1,8 +1,9 @@
 # Release notes
 
-## Unreleased
+## 1.5.1
 
 - Fleet progress counts ready targets while they await confirmation, with separate segments for ready and verified targets.
+- The README illustrates single-Deployment and fleet rollout watches with example screenshots.
 
 ## 1.5.0
 
